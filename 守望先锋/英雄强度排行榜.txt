@@ -1,0 +1,1862 @@
+import org.apache.poi.ss.usermodel.BorderStyle;
+import org.apache.poi.ss.usermodel.Cell;
+import org.apache.poi.ss.usermodel.CellStyle;
+import org.apache.poi.ss.usermodel.FillPatternType;
+import org.apache.poi.ss.usermodel.HorizontalAlignment;
+import org.apache.poi.ss.usermodel.IndexedColors;
+import org.apache.poi.ss.usermodel.Row;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.VerticalAlignment;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import tukuai.core.ai.GlobalAiService;
+import tukuai.ui.kit.ActionButton;
+import tukuai.ui.kit.FontUtils;
+import tukuai.ui.kit.GlassPanel;
+import tukuai.ui.kit.GlassTextField;
+
+import javax.swing.BorderFactory;
+import javax.swing.DefaultListCellRenderer;
+import javax.swing.JButton;
+import javax.swing.JComboBox;
+import javax.swing.JFileChooser;
+import javax.swing.JLabel;
+import javax.swing.JList;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JSplitPane;
+import javax.swing.JTextArea;
+import javax.swing.JViewport;
+import javax.swing.Scrollable;
+import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
+import javax.swing.border.EmptyBorder;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.filechooser.FileNameExtensionFilter;
+import java.awt.BasicStroke;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.Cursor;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.awt.Font;
+import java.awt.FontMetrics;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.GridLayout;
+import java.awt.Insets;
+import java.awt.Rectangle;
+import java.awt.RenderingHints;
+import java.awt.Toolkit;
+import java.awt.datatransfer.StringSelection;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+* 守望先锋版本强势英雄排行面板（坦克 / 输出 / 奶妈 各 TOP 5）
+* 综合维度：版本胜率 + 职业队使用率 + 版本综合强度
+  */
+  public class OverwatchMetaRankPanel extends JPanel implements AutoCloseable {
+
+  private static final Color TEXT_PRIMARY = new Color(242, 246, 252);
+  private static final Color TEXT_SECONDARY = new Color(175, 188, 208);
+  private static final Color TEXT_MUTED = new Color(130, 145, 168);
+
+  private static final Color CARD_BG = new Color(26, 32, 46, 185);
+  private static final Color CARD_HOVER_BG = new Color(36, 45, 65, 210);
+  private static final Color CARD_SELECTED_BG = new Color(42, 54, 78, 230);
+  private static final Color SUB_PANEL_BG = new Color(18, 23, 35, 175);
+  private static final Color BORDER_SUBTLE = new Color(255, 255, 255, 32);
+
+  private static final Color COLOR_ALL = new Color(139, 92, 246);
+  private static final Color COLOR_TANK = new Color(59, 130, 246);
+  private static final Color COLOR_DPS = new Color(239, 68, 68);
+  private static final Color COLOR_SUPPORT = new Color(16, 185, 129);
+
+  private static final Color METRIC_WIN = new Color(45, 212, 191);
+  private static final Color METRIC_PRO = new Color(251, 146, 60);
+  private static final Color METRIC_STRENGTH = new Color(167, 139, 250);
+
+  private static final Color TIER_S_PLUS = new Color(245, 158, 11);
+  private static final Color TIER_S = new Color(168, 85, 247);
+  private static final Color TIER_A_PLUS = new Color(56, 189, 248);
+
+  private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+  private final AtomicBoolean aiBusy = new AtomicBoolean(false);
+  private volatile boolean closed = false;
+
+  private final Map<Role, List<HeroEntry>> roleData = new EnumMap<>(Role.class);
+  private String dataSnapshotLabel = "2026 第5赛季天梯胜率 + OWCS 职业赛场使用率综合基准";
+
+  private RoleFilter activeRoleFilter = RoleFilter.ALL;
+  private SortMode activeSortMode = SortMode.STRENGTH;
+  private HeroEntry selectedHero;
+
+  // 顶部组件
+  private JLabel subtitleLabel;
+  private ActionButton btnAiRefresh;
+  private ActionButton btnResetDefault;
+  private ActionButton btnExportExcel;
+  private ActionButton btnCopyText;
+
+  // 筛选与控制栏
+  private final Map<RoleFilter, RoleTabButton> roleTabButtons = new EnumMap<>(RoleFilter.class);
+  private JComboBox<SortMode> sortComboBox;
+  private GlassTextField searchField;
+  private GlassTextField aiContextField;
+
+  // 左侧列表
+  private ScrollableListPanel heroListContainer;
+  private JScrollPane heroListScrollPane;
+
+  // 右侧详情与图表
+  private JLabel detailNameLabel;
+  private JLabel detailMetaLabel;
+  private JLabel detailTierLabel;
+  private RoleComparisonChartPanel chartPanel;
+  private JTextArea detailInfoArea;
+
+  // 右下角 AI 战术顾问
+  private GlassTextField aiPromptField;
+  private ActionButton btnAiHeroGuide;
+  private ActionButton btnAiCompAnalysis;
+  private JTextArea aiOutputArea;
+
+  // 底部状态栏
+  private JLabel statusLabel;
+  private JLabel aiModelLabel;
+
+  public OverwatchMetaRankPanel() {
+  setOpaque(false);
+  setLayout(new BorderLayout(12, 12));
+  setBorder(new EmptyBorder(12, 12, 12, 12));
+
+       loadDefaultMetaData();
+       initComponents();
+       bindEvents();
+       refreshHeroListUI();
+       selectInitialHero();
+       updateAiModelStatus();
+  }
+
+  private void initComponents() {
+  // 1. 顶部区域（标题栏 + 筛选栏）
+  JPanel northWrapper = new JPanel(new BorderLayout(0, 10));
+  northWrapper.setOpaque(false);
+
+       GlassPanel headerPanel = new GlassPanel(new BorderLayout(12, 6));
+       headerPanel.setBorder(new EmptyBorder(12, 16, 12, 16));
+
+       JPanel titleBox = new JPanel(new GridLayout(2, 1, 0, 4));
+       titleBox.setOpaque(false);
+
+       JLabel titleLabel = new JLabel("守望先锋 版本强势英雄排行（坦克 / 输出 / 奶妈 TOP 5）");
+       titleLabel.setFont(FontUtils.getChineseFont(Font.BOLD, 18));
+       titleLabel.setForeground(TEXT_PRIMARY);
+
+       subtitleLabel = new JLabel("当前数据：" + dataSnapshotLabel);
+       subtitleLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+       subtitleLabel.setForeground(TEXT_SECONDARY);
+
+       titleBox.add(titleLabel);
+       titleBox.add(subtitleLabel);
+
+       JPanel topActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 2));
+       topActions.setOpaque(false);
+
+       btnAiRefresh = new ActionButton("AI 实时更新排行");
+       btnAiRefresh.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+       btnAiRefresh.setToolTipText("调用全局 AI 模型，按下方输入的版本/分段维度重新生成三位置 TOP 5");
+
+       btnResetDefault = new ActionButton("恢复基准数据");
+       btnResetDefault.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+
+       btnExportExcel = new ActionButton("导出 Excel");
+       btnExportExcel.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+
+       btnCopyText = new ActionButton("复制榜单");
+       btnCopyText.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+
+       topActions.add(btnAiRefresh);
+       topActions.add(btnResetDefault);
+       topActions.add(btnExportExcel);
+       topActions.add(btnCopyText);
+
+       headerPanel.add(titleBox, BorderLayout.CENTER);
+       headerPanel.add(topActions, BorderLayout.EAST);
+
+       // 控制栏：角色标签 + 排序 + 筛选 + AI 维度
+       GlassPanel controlPanel = new GlassPanel(new BorderLayout(10, 8));
+       controlPanel.setBorder(new EmptyBorder(10, 14, 10, 14));
+
+       JPanel tabRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+       tabRow.setOpaque(false);
+
+       for (RoleFilter filter : RoleFilter.values()) {
+           RoleTabButton tabBtn = new RoleTabButton(filter.displayName, filter.accentColor);
+           tabBtn.setSelectedTab(filter == activeRoleFilter);
+           roleTabButtons.put(filter, tabBtn);
+           tabRow.add(tabBtn);
+       }
+
+       JPanel filterRightRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+       filterRightRow.setOpaque(false);
+
+       JLabel sortLabel = createFieldLabel("排序：");
+       sortComboBox = new JComboBox<>(SortMode.values());
+       sortComboBox.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+       sortComboBox.setPreferredSize(new Dimension(138, 30));
+       sortComboBox.setRenderer(new DarkComboRenderer());
+
+       JLabel searchLabel = createFieldLabel("筛选：");
+       searchField = new GlassTextField();
+       searchField.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+       searchField.setPreferredSize(new Dimension(135, 30));
+       searchField.setToolTipText("输入中文名、英文名或定位关键词进行实时筛选");
+
+       JLabel contextLabel = createFieldLabel("AI 更新维度：");
+       aiContextField = new GlassTextField();
+       aiContextField.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+       aiContextField.setPreferredSize(new Dimension(210, 30));
+       aiContextField.setText("2026 当前版本 宗师与OWCS职业赛场");
+       aiContextField.setToolTipText("点击「AI 实时更新排行」时将以此维度生成榜单，例如：钻石以下上分 / 6v6模式");
+
+       filterRightRow.add(sortLabel);
+       filterRightRow.add(sortComboBox);
+       filterRightRow.add(searchLabel);
+       filterRightRow.add(searchField);
+       filterRightRow.add(contextLabel);
+       filterRightRow.add(aiContextField);
+
+       controlPanel.add(tabRow, BorderLayout.WEST);
+       controlPanel.add(filterRightRow, BorderLayout.CENTER);
+
+       northWrapper.add(headerPanel, BorderLayout.NORTH);
+       northWrapper.add(controlPanel, BorderLayout.CENTER);
+       add(northWrapper, BorderLayout.NORTH);
+
+       // 2. 中间分栏：左侧排行卡片列表 + 右侧详情/图表/AI 助手
+       GlassPanel leftPanel = new GlassPanel(new BorderLayout(0, 8));
+       leftPanel.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+       JLabel leftHeader = new JLabel("强势英雄榜单（点击卡片查看同位置对比与实战详情）");
+       leftHeader.setFont(FontUtils.getChineseFont(Font.BOLD, 14));
+       leftHeader.setForeground(TEXT_PRIMARY);
+       leftHeader.setBorder(new EmptyBorder(2, 4, 4, 4));
+       leftPanel.add(leftHeader, BorderLayout.NORTH);
+
+       heroListContainer = new ScrollableListPanel();
+       heroListContainer.setOpaque(false);
+       heroListContainer.setLayout(new GridBagLayout());
+
+       heroListScrollPane = new JScrollPane(heroListContainer);
+       configureTransparentScrollPane(heroListScrollPane);
+       leftPanel.add(heroListScrollPane, BorderLayout.CENTER);
+
+       // 右侧主容器
+       JPanel rightContainer = new JPanel(new BorderLayout(0, 10));
+       rightContainer.setOpaque(false);
+
+       // 右上：英雄详情 + 同位置柱状对比图
+       GlassPanel detailPanel = new GlassPanel(new BorderLayout(0, 8));
+       detailPanel.setBorder(new EmptyBorder(12, 14, 12, 14));
+
+       JPanel detailHeader = new JPanel(new BorderLayout(8, 2));
+       detailHeader.setOpaque(false);
+
+       JPanel nameBlock = new JPanel(new GridLayout(2, 1, 0, 2));
+       nameBlock.setOpaque(false);
+
+       detailNameLabel = new JLabel("请选择英雄");
+       detailNameLabel.setFont(FontUtils.getChineseFont(Font.BOLD, 17));
+       detailNameLabel.setForeground(TEXT_PRIMARY);
+
+       detailMetaLabel = new JLabel("位置 | 定位 | 胜率 | 职业使用率");
+       detailMetaLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+       detailMetaLabel.setForeground(TEXT_SECONDARY);
+
+       nameBlock.add(detailNameLabel);
+       nameBlock.add(detailMetaLabel);
+
+       detailTierLabel = new JLabel("S+", SwingConstants.CENTER);
+       detailTierLabel.setFont(FontUtils.getChineseFont(Font.BOLD, 15));
+       detailTierLabel.setForeground(Color.WHITE);
+       detailTierLabel.setPreferredSize(new Dimension(54, 34));
+       detailTierLabel.setOpaque(false);
+
+       TranslucentPanel tierBadgeBox = new TranslucentPanel(new BorderLayout(), new Color(245, 158, 11, 210), new Color(255, 255, 255, 60), 10);
+       tierBadgeBox.add(detailTierLabel, BorderLayout.CENTER);
+       tierBadgeBox.setPreferredSize(new Dimension(56, 34));
+
+       detailHeader.add(nameBlock, BorderLayout.CENTER);
+       detailHeader.add(tierBadgeBox, BorderLayout.EAST);
+
+       chartPanel = new RoleComparisonChartPanel();
+       chartPanel.setPreferredSize(new Dimension(360, 176));
+
+       detailInfoArea = createTransparentTextArea(13);
+       detailInfoArea.setText("点击左侧任意英雄卡片，即可查看核心强势点、最佳搭档、克制关系、强势地图与上分要点。");
+
+       TranslucentPanel detailTextBg = new TranslucentPanel(new BorderLayout(), SUB_PANEL_BG, BORDER_SUBTLE, 10);
+       JScrollPane detailInfoScroll = new JScrollPane(detailInfoArea);
+       configureTransparentScrollPane(detailInfoScroll);
+       detailTextBg.add(detailInfoScroll, BorderLayout.CENTER);
+       detailTextBg.setPreferredSize(new Dimension(360, 175));
+
+       JPanel detailBody = new JPanel(new BorderLayout(0, 8));
+       detailBody.setOpaque(false);
+       detailBody.add(chartPanel, BorderLayout.NORTH);
+       detailBody.add(detailTextBg, BorderLayout.CENTER);
+
+       detailPanel.add(detailHeader, BorderLayout.NORTH);
+       detailPanel.add(detailBody, BorderLayout.CENTER);
+
+       // 右下：AI 战术分析与克制顾问
+       GlassPanel aiPanel = new GlassPanel(new BorderLayout(0, 8));
+       aiPanel.setBorder(new EmptyBorder(12, 14, 12, 14));
+
+       JLabel aiTitle = new JLabel("AI 阵容克制与上分顾问");
+       aiTitle.setFont(FontUtils.getChineseFont(Font.BOLD, 14));
+       aiTitle.setForeground(TEXT_PRIMARY);
+
+       JPanel aiInputBar = new JPanel(new BorderLayout(6, 0));
+       aiInputBar.setOpaque(false);
+
+       aiPromptField = new GlassTextField();
+       aiPromptField.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+       aiPromptField.setText("对面选了D.Va+猎空+雾子，我方推荐怎么反制？");
+       aiPromptField.setToolTipText("输入敌方阵容、地图或你想咨询的对局问题");
+
+       JPanel aiBtnGroup = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+       aiBtnGroup.setOpaque(false);
+
+       btnAiHeroGuide = new ActionButton("当前英雄攻略");
+       btnAiHeroGuide.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+
+       btnAiCompAnalysis = new ActionButton("阵容克制分析");
+       btnAiCompAnalysis.setFont(FontUtils.getChineseFont(Font.BOLD, 12));
+
+       aiBtnGroup.add(btnAiHeroGuide);
+       aiBtnGroup.add(btnAiCompAnalysis);
+
+       aiInputBar.add(aiPromptField, BorderLayout.CENTER);
+       aiInputBar.add(aiBtnGroup, BorderLayout.EAST);
+
+       JPanel aiTopBox = new JPanel(new BorderLayout(0, 6));
+       aiTopBox.setOpaque(false);
+       aiTopBox.add(aiTitle, BorderLayout.NORTH);
+       aiTopBox.add(aiInputBar, BorderLayout.CENTER);
+
+       aiOutputArea = createTransparentTextArea(13);
+       aiOutputArea.setText("提示：可点击「当前英雄攻略」获取当前选中英雄的威能选择、技能循环与站位技巧；或在上方输入敌方阵容点击「阵容克制分析」。");
+
+       TranslucentPanel aiOutputBg = new TranslucentPanel(new BorderLayout(), SUB_PANEL_BG, BORDER_SUBTLE, 10);
+       JScrollPane aiOutputScroll = new JScrollPane(aiOutputArea);
+       configureTransparentScrollPane(aiOutputScroll);
+       aiOutputBg.add(aiOutputScroll, BorderLayout.CENTER);
+       aiOutputBg.setPreferredSize(new Dimension(360, 155));
+
+       aiPanel.add(aiTopBox, BorderLayout.NORTH);
+       aiPanel.add(aiOutputBg, BorderLayout.CENTER);
+
+       JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, detailPanel, aiPanel);
+       rightSplit.setOpaque(false);
+       rightSplit.setBorder(BorderFactory.createEmptyBorder());
+       rightSplit.setDividerSize(6);
+       rightSplit.setResizeWeight(0.60);
+       rightSplit.setContinuousLayout(true);
+       rightContainer.add(rightSplit, BorderLayout.CENTER);
+
+       JSplitPane mainSplit = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, leftPanel, rightContainer);
+       mainSplit.setOpaque(false);
+       mainSplit.setBorder(BorderFactory.createEmptyBorder());
+       mainSplit.setDividerSize(8);
+       mainSplit.setResizeWeight(0.55);
+       mainSplit.setContinuousLayout(true);
+
+       add(mainSplit, BorderLayout.CENTER);
+
+       // 3. 底部状态栏
+       GlassPanel statusBar = new GlassPanel(new BorderLayout(12, 0));
+       statusBar.setBorder(new EmptyBorder(7, 14, 7, 14));
+
+       statusLabel = new JLabel("就绪：已加载坦克 / 输出 / 奶妈共 15 位版本强势英雄数据");
+       statusLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+       statusLabel.setForeground(TEXT_SECONDARY);
+
+       aiModelLabel = new JLabel();
+       aiModelLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+       aiModelLabel.setForeground(TEXT_MUTED);
+
+       statusBar.add(statusLabel, BorderLayout.WEST);
+       statusBar.add(aiModelLabel, BorderLayout.EAST);
+       add(statusBar, BorderLayout.SOUTH);
+  }
+
+  private void bindEvents() {
+  for (Map.Entry<RoleFilter, RoleTabButton> entry : roleTabButtons.entrySet()) {
+  RoleFilter filter = entry.getKey();
+  RoleTabButton btn = entry.getValue();
+  btn.addActionListener(e -> {
+  activeRoleFilter = filter;
+  for (Map.Entry<RoleFilter, RoleTabButton> item : roleTabButtons.entrySet()) {
+  item.getValue().setSelectedTab(item.getKey() == activeRoleFilter);
+  }
+  refreshHeroListUI();
+  ensureSelectionMatchesFilter();
+  });
+  }
+
+       sortComboBox.addActionListener(e -> {
+           SortMode chosen = (SortMode) sortComboBox.getSelectedItem();
+           if (chosen != null) {
+               activeSortMode = chosen;
+               refreshHeroListUI();
+               updateDetailPanel();
+           }
+       });
+
+       searchField.getDocument().addDocumentListener(new DocumentListener() {
+           @Override
+           public void insertUpdate(DocumentEvent e) {
+               refreshHeroListUI();
+           }
+
+           @Override
+           public void removeUpdate(DocumentEvent e) {
+               refreshHeroListUI();
+           }
+
+           @Override
+           public void changedUpdate(DocumentEvent e) {
+               refreshHeroListUI();
+           }
+       });
+
+       btnResetDefault.addActionListener(e -> {
+           loadDefaultMetaData();
+           subtitleLabel.setText("当前数据：" + dataSnapshotLabel);
+           refreshHeroListUI();
+           selectInitialHero();
+           setStatus("已恢复内置 2026 第5赛季基准强势榜单（15位英雄）");
+       });
+
+       btnCopyText.addActionListener(e -> copyRankingToClipboard());
+       btnExportExcel.addActionListener(e -> exportToExcel());
+       btnAiRefresh.addActionListener(e -> triggerAiMetaRefresh());
+       btnAiHeroGuide.addActionListener(e -> triggerAiHeroGuide());
+       btnAiCompAnalysis.addActionListener(e -> triggerAiCompAnalysis());
+  }
+
+  private void loadDefaultMetaData() {
+  roleData.clear();
+  dataSnapshotLabel = "2026 第5赛季天梯胜率 + OWCS 职业赛场使用率综合基准";
+
+       List<HeroEntry> tanks = new ArrayList<>();
+       tanks.add(new HeroEntry(
+               Role.TANK, "D.Va", "D.Va / 宋哈娜", "S+", 49.8, 24.6, 96,
+               "全能机动 / 矩阵保排",
+               "OWCS 职业赛场选用率第一重装，高机动抢高台与防御矩阵保核能力无可替代。",
+               "防御矩阵可吞噬关键伤害与终极技能，推进器低冷却兼顾切后排与回防保护，全图适应度极高。",
+               "猎空、源氏、雾子、朱诺、卢西奥",
+               "畏惧高能查莉娅、秩序之光、美等光束无视矩阵英雄；强力克制长枪与爆发型弹道输出。",
+               "直布罗陀、多拉多、努巴尼、新皇后街",
+               "避免正面硬扛光束伤害，优先利用地形高台制造交叉火力，留好推进器应对撤退或收割残血。"
+       ));
+       tanks.add(new HeroEntry(
+               Role.TANK, "渣客女王", "Junker Queen", "S+", 54.2, 9.8, 94,
+               "天梯胜率王 / 近战冲阵",
+               "当前版本天梯胜率领跑重装，宗师分段近距离压制与流血续航极具统治力。",
+               "命令怒吼提供群体加速与临时护盾，飞刀拉人配合斧劈斩杀脆皮极快，流血回血让残局翻盘率极高。",
+               "卢西奥、布里吉塔、源氏、猎空、死神",
+               "畏惧安娜禁疗瓶、雾子铃铛净化流血与远距离长枪消耗；克制短手无机动前排。",
+               "新渣客城、苏拉瓦萨、伊利奥斯、漓江塔",
+               "逼出敌方雾子铃铛或安娜禁疗后再交大招暴走；怒吼优先用于全队提速进场或残血救命。"
+       ));
+       tanks.add(new HeroEntry(
+               Role.TANK, "查莉娅", "Zarya", "S", 51.2, 19.5, 92,
+               "高能压制 / 反制 D.Va",
+               "OWCS 职业使用率第二重装，高分段禁用常客，高能量正面融化前排能力极强。",
+               "双气泡可灵活分配给自身或突进队友，高能量激光无视矩阵与弹反，重力喷涌一锤定音。",
+               "死神、源氏、猎空、卢西奥、安娜",
+               "畏惧温斯顿拉扯换血、莱因哈特盾压与远距离狙击；显著克制 D.Va、奥丽莎及高爆发集火。",
+               "国王大道、绿洲城、尼泊尔、斗兽场",
+               "控制好两个气泡的节奏，切忌一次性交空；保持 60 以上能量时再主动压线逼迫敌方交保命技能。"
+       ));
+       tanks.add(new HeroEntry(
+               Role.TANK, "温斯顿", "Winston", "S", 52.4, 14.2, 90,
+               "放狗核心 / 高地统治",
+               "职业队放狗体系常青树，高地地图选用率居高不下，版本天梯胜率稳居前列。",
+               "屏障护盾可完美隔绝敌方前排与奶妈视野，右键蓄力补足远距压血与落地斩杀，大招原始暴怒拉扯空间极大。",
+               "猎空、源氏、索杰恩、安娜、雾子",
+               "畏惧死神、卡西迪、堡垒与布里吉塔反制；强力克制低机动后排与狙击体系。",
+               "直布罗陀、埃斯佩兰萨、努巴尼、多拉多",
+               "尽量用步行或高台下跳省下喷射背包用于撤离；屏障不要一落地就秒交，看准控制技能再罩下。"
+       ));
+       tanks.add(new HeroEntry(
+               Role.TANK, "骇灾", "Hazard", "A+", 51.4, 11.5, 88,
+               "突进封路 / 强力格挡",
+               "高分段与职业赛场稳定强势的新锐重装，兼具高机动切入、地形分割与格挡承伤。",
+               "尖刺墙体可瞬间隔断退路并补足击杀，飞扑斩击爆发可观，格挡减伤反击让他敢打敢退。",
+               "猎空、索杰恩、朱诺、卢西奥、雾子",
+               "畏惧安娜睡眠禁疗与长距离高额破防火力；克制缺乏位移的后排与阵地防守阵容。",
+               "苏拉瓦萨、釜山、新皇后街、暴雪世界",
+               "利用尖刺墙封住敌方后排撤退路线或拆散双辅站位，格挡期间注意面向主要伤害来源。"
+       ));
+
+       List<HeroEntry> dps = new ArrayList<>();
+       dps.add(new HeroEntry(
+               Role.DPS, "猎空", "Tracer", "S+", 50.8, 28.2, 98,
+               "职业绝对核心 / 侧翼拉扯",
+               "OWCS 职业赛场与宗师分段双料一姐，极高的机动上限与持续骚扰让任何阵容难以处理。",
+               "三段闪现加闪回赋予顶级容错，可无限拉扯敌方双辅注意力，脉冲炸弹充能快且精准破点。",
+               "温斯顿、D.Va、骇灾、雾子、卢西奥",
+               "畏惧卡西迪磁力反制、托比昂炮台与布里吉塔护排；克制几乎所有孤立后排与无位移输出。",
+               "全图通用，尤以控制图、推进图与闪点图表现最佳",
+               "不要在正面硬刚，等待己方坦克进场瞬间同步切入侧翼；永远保留至少一段闪现或闪回保命。"
+       ));
+       dps.add(new HeroEntry(
+               Role.DPS, "索杰恩", "Sojourn", "S+", 50.6, 18.6, 95,
+               "机动长枪 / 电磁炮爆发",
+               "职业队与高分段最稳定的长枪主力，兼顾正面火力压制、高台机动与瞬秒斩杀能力。",
+               "高能电磁炮随时威胁 250 血脆皮，强力滑铲兼顾追击与逃生，大招超频单核改写团战能力极强。",
+               "温斯顿、D.Va、雾子、朱诺、安娜",
+               "畏惧双放狗同步贴脸压制与盾牌阻挡充能；克制中距离脆皮与缺乏掩体的阵地阵容。",
+               "皇家赛道、多拉多、埃斯佩兰萨、好莱坞",
+               "左键打重装快速攒满电磁炮能量，转火右键精准点杀敌方辅助或输出；滑铲尽量留作保命位移。"
+       ));
+       dps.add(new HeroEntry(
+               Role.DPS, "源氏", "Genji", "S", 52.5, 14.0, 92,
+               "高胜率刺客 / 冲阵收割",
+               "版本天梯胜率与出场率双高，机动收割与闪避反制让其在快节奏对局中如鱼得水。",
+               "击杀刷新影袭带来极高连杀上限，闪避可化解大量致命伤害，配合纳米激素或加速进场破坏力惊人。",
+               "温斯顿、渣客女王、查莉娅、安娜、朱诺",
+               "畏惧查莉娅、秩序之光、美与温斯顿等无视闪避的持续伤害；克制长枪狙击与孤立输出。",
+               "漓江塔、直布罗陀、国王大道、新渣客城",
+               "多利用二段跳与爬墙占据侧翼视野，切勿无信息盲目交影进人群，紧盯敌方半血目标完成刷新收割。"
+       ));
+       dps.add(new HeroEntry(
+               Role.DPS, "卡西迪", "Cassidy", "S", 50.4, 21.7, 91,
+               "中距压制 / 防放狗核心",
+               "宗师分段禁用与选用率双高，中近距离稳定爆发加位移禁用，是反制刺客阵容的头号利器。",
+               "左键点射伤害扎实稳定，限制位移技能直接克死猎空与源氏，翻滚减伤与快速换弹提升近战换血能力。",
+               "查莉娅、D.Va、雾子、布里吉塔、安娜",
+               "畏惧超远距离狙击（黑百合/艾什）与盾牌消耗；强力克制猎空、源氏、探奇、骇灾。",
+               "国王大道、好莱坞、艾兴瓦尔德、斗兽场",
+               "站位靠近己方辅助形成交叉保护，看到敌方刺客露头优先留住控制技能，翻滚可用于硬吃爆发伤害。"
+       ));
+       dps.add(new HeroEntry(
+               Role.DPS, "秩序之光", "Symmetra", "A+", 54.4, 13.4, 89,
+               "超高胜率 / 职业传送战术",
+               "天梯胜率高达 54.4% 的同时在 OWCS 职业赛场使用率超 13%，团队传送门转点价值极高。",
+               "传送门可带领重装全员直接跨地形绕后抢点，三级满充能光束穿透矩阵快速融化前排，光幕大招分割战场。",
+               "查莉娅、莱因哈特、渣客女王、卢西奥、朱诺",
+               "畏惧法老之鹰、回声等空军及超远长枪消耗；强力克制 D.Va、西格玛、奥丽莎与阵地坦克。",
+               "漓江塔、尼泊尔、苏拉瓦萨、新渣客城",
+               "开局与队友沟通快速架设传送门抢占关键高台或点位；对阵盾坦时利用护盾免费充能并维持三级激光。"
+       ));
+
+       List<HeroEntry> supports = new ArrayList<>();
+       supports.add(new HeroEntry(
+               Role.SUPPORT, "雾子", "Kiriko", "S+", 50.6, 25.7, 97,
+               "职业一姐 / 铃铛净化保核",
+               "OWCS 职业赛场全英雄使用率第一，集净化无敌、跨墙支援、高爆头输出与顶级大招于一身。",
+               "铃铛瞬间化解禁疗、燃烧、流血与爆发斩杀，瞬步提供极强自保与跟进，狐步大招团战压制力拉满。",
+               "全阵容百搭，与 D.Va、渣客女王、猎空、卢西奥尤为契合",
+               "畏惧高精准度长枪提前逼出铃铛；几乎克制一切依赖异常状态与瞬时爆发的阵容。",
+               "全图通用，尤其适合多掩体与快节奏团战地图",
+               "铃铛是全队最值钱的资源，切忌因为队友掉少量血就随手交掉；治疗符间隙穿插苦无抽射敌方头线。"
+       ));
+       supports.add(new HeroEntry(
+               Role.SUPPORT, "卢西奥", "Lucio", "S+", 51.4, 21.4, 95,
+               "体系引擎 / 团队提速开团",
+               "职业队使用率第二支援，群体加速决定整支队伍的开团与拉扯节奏，版本胜率稳健。",
+               "加速光环是地推与冲阵的核心驱动力，滑墙高机动极难击杀，音障反制敌方进攻大招价值极高。",
+               "渣客女王、查莉娅、秩序之光、雾子、安娜",
+               "畏惧卡西迪、托比昂等稳定命中英雄限制走位；克制缺乏机动性的笨重阵地阵容。",
+               "伊利奥斯、漓江塔、新渣客城、苏拉瓦萨",
+               "强音优先留给团队进场提速或撤退拉扯而非单纯刷血量；多利用滑墙视野报点并驱赶敌方高台输出。"
+       ));
+       supports.add(new HeroEntry(
+               Role.SUPPORT, "朱诺", "Juno", "S", 51.2, 16.9, 93,
+               "机动群奶 / 提速爆发",
+               "天梯高人气且职业赛场高频登场的机动主辅，团队超光速环与轨道射线带来极强团战统治力。",
+               "滑翔加速自保能力出色，脉冲鱼雷兼顾群体抬血与残血补刀，大招轨道射线同时提供高额治疗与增伤。",
+               "D.Va、骇灾、索杰恩、布里吉塔、雾子",
+               "畏惧高准度黑百合/索杰恩对空中目标点杀；克制爆发不足的消耗阵容。",
+               "埃斯佩兰萨、新皇后街、直布罗陀、暴雪世界",
+               "开团或反打时提前在通道口放出超光速环帮坦克提速；空中滑翔时贴近掩体顶部，避免暴露在开阔天际线。"
+       ));
+       supports.add(new HeroEntry(
+               Role.SUPPORT, "布里吉塔", "Brigitte", "S", 53.6, 11.8, 91,
+               "高胜率副奶 / 反放狗护卫",
+               "天梯胜率位居支援前列，宗师分段 SS 级副奶，守护主奶与持续触发激励群疗能力极强。",
+               "流星链锤远程安全触发激励回血并击退进场坦克，护盾猛击提供灵活位移与打断，护甲包远距精准保刺客。",
+               "安娜、朱诺、禅雅塔、猎空、渣客女王",
+               "畏惧拉玛刹、法老之鹰、垃圾鼠等破盾消耗；强力克制温斯顿、猎空、源氏、末日铁拳。",
+               "多拉多、国王大道、直布罗陀、尼泊尔",
+               "核心职责是保住己方主奶而非盲目前压拼刀；用好链锤保持激励覆盖率，盾击多留作撤退拉开身位。"
+       ));
+       supports.add(new HeroEntry(
+               Role.SUPPORT, "安娜", "Ana", "A+", 50.3, 15.5, 90,
+               "功能主奶 / 禁疗定胜负",
+               "高分段与职业赛场常青功能型主奶，生物手雷禁疗与麻醉镖单点反制上限极高。",
+               "禁疗瓶直接瓦解敌方重装续航，麻醉镖打断关键冲阵与大招，纳米激素配合放狗前排或源氏统治团战。",
+               "温斯顿、源氏、查莉娅、布里吉塔、卢西奥",
+               "畏惧雾子铃铛净化禁疗与双放狗同时切后排；克制渣客女王、毛加、路霸等高回血重装。",
+               "艾兴瓦尔德、国王大道、直布罗陀、阿努比斯相关长线掩体图",
+               "站位保持长视野且靠近掩体，手雷优先进攻性砸中敌方前排制造击杀窗口，而非仅用来给自己补血。"
+       ));
+
+       roleData.put(Role.TANK, tanks);
+       roleData.put(Role.DPS, dps);
+       roleData.put(Role.SUPPORT, supports);
+  }
+
+  private void refreshHeroListUI() {
+  heroListContainer.removeAll();
+  String keyword = searchField.getText() == null ? "" : searchField.getText().trim().toLowerCase(Locale.ROOT);
+
+       GridBagConstraints gbc = new GridBagConstraints();
+       gbc.gridx = 0;
+       gbc.gridy = 0;
+       gbc.weightx = 1.0;
+       gbc.fill = GridBagConstraints.HORIZONTAL;
+       gbc.insets = new Insets(0, 2, 8, 2);
+
+       List<Role> targetRoles = activeRoleFilter == RoleFilter.ALL
+               ? List.of(Role.TANK, Role.DPS, Role.SUPPORT)
+               : List.of(activeRoleFilter.mappedRole);
+
+       int displayedCount = 0;
+
+       for (Role role : targetRoles) {
+           List<HeroEntry> sorted = getSortedHeroes(role);
+           List<HeroEntry> filtered = new ArrayList<>();
+           for (HeroEntry hero : sorted) {
+               if (matchesKeyword(hero, keyword)) {
+                   filtered.add(hero);
+               }
+           }
+           if (filtered.isEmpty()) {
+               continue;
+           }
+
+           if (activeRoleFilter == RoleFilter.ALL) {
+               JPanel groupHeader = createRoleGroupHeader(role, filtered.size());
+               gbc.insets = new Insets(displayedCount == 0 ? 0 : 10, 2, 6, 2);
+               heroListContainer.add(groupHeader, gbc);
+               gbc.gridy++;
+               gbc.insets = new Insets(0, 2, 8, 2);
+           }
+
+           for (int i = 0; i < filtered.size(); i++) {
+               HeroEntry hero = filtered.get(i);
+               int rankInRole = sorted.indexOf(hero) + 1;
+               HeroCardPanel card = new HeroCardPanel(hero, rankInRole, hero == selectedHero);
+               card.addMouseListener(new MouseAdapter() {
+                   @Override
+                   public void mouseClicked(MouseEvent e) {
+                       selectedHero = hero;
+                       refreshHeroListUI();
+                       updateDetailPanel();
+                   }
+               });
+               heroListContainer.add(card, gbc);
+               gbc.gridy++;
+               displayedCount++;
+           }
+       }
+
+       if (displayedCount == 0) {
+           JLabel emptyLabel = new JLabel("未找到匹配的英雄，请清空筛选关键词后重试。", SwingConstants.CENTER);
+           emptyLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 14));
+           emptyLabel.setForeground(TEXT_MUTED);
+           emptyLabel.setBorder(new EmptyBorder(40, 10, 40, 10));
+           heroListContainer.add(emptyLabel, gbc);
+           gbc.gridy++;
+       }
+
+       // 底部弹性占位
+       gbc.weighty = 1.0;
+       gbc.fill = GridBagConstraints.BOTH;
+       JPanel filler = new JPanel();
+       filler.setOpaque(false);
+       heroListContainer.add(filler, gbc);
+
+       heroListContainer.revalidate();
+       heroListContainer.repaint();
+  }
+
+  private JPanel createRoleGroupHeader(Role role, int count) {
+  TranslucentPanel bar = new TranslucentPanel(
+  new BorderLayout(8, 0),
+  new Color(role.accentColor.getRed(), role.accentColor.getGreen(), role.accentColor.getBlue(), 40),
+  new Color(role.accentColor.getRed(), role.accentColor.getGreen(), role.accentColor.getBlue(), 110),
+  8
+  );
+  bar.setBorder(new EmptyBorder(6, 12, 6, 12));
+
+       JLabel left = new JLabel(role.displayName + " TOP " + count);
+       left.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+       left.setForeground(TEXT_PRIMARY);
+
+       JLabel right = new JLabel("当前排序：" + activeSortMode.label);
+       right.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+       right.setForeground(TEXT_SECONDARY);
+
+       bar.add(left, BorderLayout.WEST);
+       bar.add(right, BorderLayout.EAST);
+       return bar;
+  }
+
+  private List<HeroEntry> getSortedHeroes(Role role) {
+  List<HeroEntry> list = new ArrayList<>(roleData.getOrDefault(role, List.of()));
+  Comparator<HeroEntry> comparator = switch (activeSortMode) {
+  case STRENGTH -> Comparator.comparingInt(HeroEntry::strengthScore).reversed()
+  .thenComparing(Comparator.comparingDouble(HeroEntry::proPickRate).reversed());
+  case WIN_RATE -> Comparator.comparingDouble(HeroEntry::winRate).reversed()
+  .thenComparing(Comparator.comparingInt(HeroEntry::strengthScore).reversed());
+  case PRO_PICK -> Comparator.comparingDouble(HeroEntry::proPickRate).reversed()
+  .thenComparing(Comparator.comparingInt(HeroEntry::strengthScore).reversed());
+  };
+  list.sort(comparator);
+  return list;
+  }
+
+  private boolean matchesKeyword(HeroEntry hero, String keyword) {
+  if (keyword.isEmpty()) {
+  return true;
+  }
+  return hero.name().toLowerCase(Locale.ROOT).contains(keyword)
+  || hero.enName().toLowerCase(Locale.ROOT).contains(keyword)
+  || hero.archetype().toLowerCase(Locale.ROOT).contains(keyword)
+  || hero.summary().toLowerCase(Locale.ROOT).contains(keyword)
+  || hero.role().displayName.toLowerCase(Locale.ROOT).contains(keyword);
+  }
+
+  private void selectInitialHero() {
+  List<HeroEntry> tanks = getSortedHeroes(Role.TANK);
+  if (!tanks.isEmpty()) {
+  selectedHero = tanks.get(0);
+  refreshHeroListUI();
+  updateDetailPanel();
+  }
+  }
+
+  private void ensureSelectionMatchesFilter() {
+  if (activeRoleFilter != RoleFilter.ALL) {
+  Role role = activeRoleFilter.mappedRole;
+  if (selectedHero == null || selectedHero.role() != role) {
+  List<HeroEntry> list = getSortedHeroes(role);
+  if (!list.isEmpty()) {
+  selectedHero = list.get(0);
+  refreshHeroListUI();
+  updateDetailPanel();
+  }
+  }
+  }
+  }
+
+  private void updateDetailPanel() {
+  if (selectedHero == null) {
+  return;
+  }
+  HeroEntry h = selectedHero;
+  detailNameLabel.setText(h.name() + "（" + h.enName() + "）");
+  detailMetaLabel.setText(String.format(
+  "%s  |  %s  |  胜率 %.1f%%  |  职业使用率 %.1f%%  |  综合强度 %d",
+  h.role().displayName, h.archetype(), h.winRate(), h.proPickRate(), h.strengthScore()
+  ));
+  detailTierLabel.setText(h.tier());
+
+       StringBuilder sb = new StringBuilder();
+       sb.append("【版本评述】").append(h.summary()).append("\n\n");
+       sb.append("【核心强势点】").append(h.strengths()).append("\n\n");
+       sb.append("【推荐搭档】").append(h.synergies()).append("\n\n");
+       sb.append("【克制与畏惧】").append(h.counters()).append("\n\n");
+       sb.append("【强势地图】").append(h.bestMaps()).append("\n\n");
+       sb.append("【实战上分要点】").append(h.tips());
+       detailInfoArea.setText(sb.toString());
+       detailInfoArea.setCaretPosition(0);
+
+       List<HeroEntry> peers = getSortedHeroes(h.role());
+       chartPanel.updateChart(h.role(), peers, h, activeSortMode);
+  }
+
+  private void updateAiModelStatus() {
+  if (GlobalAiService.isConfigured()) {
+  aiModelLabel.setText("全局 AI 已就绪：" + GlobalAiService.getActiveModelDisplayName());
+  aiModelLabel.setForeground(new Color(110, 231, 183));
+  } else {
+  aiModelLabel.setText("全局 AI 未配置（请前往 系统设置 -> 外观与常规设置 配置模型与 API Key）");
+  aiModelLabel.setForeground(new Color(251, 191, 36));
+  }
+  }
+
+  private boolean checkAiReadyWithPrompt() {
+  updateAiModelStatus();
+  if (!GlobalAiService.isConfigured()) {
+  JOptionPane.showMessageDialog(
+  this,
+  "当前尚未配置全局 AI 模型或 API Key。\n请先前往宿主软件的「系统设置 -> 外观与常规设置」选择模型并填写 API Key。",
+  "AI 未配置",
+  JOptionPane.WARNING_MESSAGE
+  );
+  return false;
+  }
+  return true;
+  }
+
+  private void triggerAiMetaRefresh() {
+  if (!checkAiReadyWithPrompt()) {
+  return;
+  }
+  if (!aiBusy.compareAndSet(false, true)) {
+  setStatus("已有 AI 任务正在执行，请稍候...");
+  return;
+  }
+
+       String contextText = aiContextField.getText() == null || aiContextField.getText().trim().isEmpty()
+               ? "当前最新版本 宗师与职业赛场综合表现"
+               : aiContextField.getText().trim();
+
+       setAiButtonsEnabled(false);
+       setStatus("正在请求全局 AI 按「" + contextText + "」更新三位置 TOP 5 英雄榜单...");
+
+       executor.submit(() -> {
+           try {
+               String systemPrompt = """
+                       你是资深的守望先锋（Overwatch）电竞数据分析师与高分段教练。
+                       请严格根据用户指定的版本/分段维度，为重装（tank）、输出（dps）、支援（support）三个位置各选出 5 位综合最强的英雄（兼顾版本胜率、职业队使用率与当前强度）。
+                       必须仅输出合法的 JSON 对象，不要包含任何多余说明或 Markdown 以外的文字。
+                       JSON 结构如下：
+                       {
+                         "versionLabel": "简短数据维度标题",
+                         "tank": [
+                           {
+                             "name": "中文名",
+                             "enName": "English Name",
+                             "tier": "S+或S或A+",
+                             "winRate": 52.3,
+                             "proPickRate": 18.5,
+                             "strengthScore": 95,
+                             "archetype": "简短定位(8字内)",
+                             "summary": "一句话核心评价",
+                             "strengths": "核心强势点说明",
+                             "synergies": "推荐搭档英雄",
+                             "counters": "畏惧与克制关系",
+                             "bestMaps": "强势地图",
+                             "tips": "实战上分要点"
+                           }
+                         ],
+                         "dps": [ /* 5位输出英雄 */ ],
+                         "support": [ /* 5位支援英雄 */ ]
+                       }
+                       注意：严禁使用任何 Emoji 或生僻符号；winRate 范围 45.0-60.0，proPickRate 范围 1.0-45.0，strengthScore 范围 75-99。
+                       """;
+
+               String userPrompt = "请生成以下维度的守望先锋坦克、输出、奶妈各 5 位版本最强英雄排行：" + contextText;
+               String raw = GlobalAiService.chat(systemPrompt, userPrompt, true, 120000);
+               JSONObject json = GlobalAiService.extractJsonObject(raw);
+
+               if (json == null) {
+                   throw new IllegalStateException("未能从模型返回内容中解析出有效 JSON 对象。");
+               }
+
+               List<HeroEntry> newTanks = parseRoleArray(Role.TANK, json.optJSONArray("tank"));
+               List<HeroEntry> newDps = parseRoleArray(Role.DPS, json.optJSONArray("dps"));
+               List<HeroEntry> newSupports = parseRoleArray(Role.SUPPORT, json.optJSONArray("support"));
+
+               if (newTanks.isEmpty() || newDps.isEmpty() || newSupports.isEmpty()) {
+                   throw new IllegalStateException("返回的某个位置英雄列表为空，请重试。");
+               }
+
+               String newLabel = json.optString("versionLabel", "AI 实时分析：" + contextText);
+
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   roleData.put(Role.TANK, newTanks);
+                   roleData.put(Role.DPS, newDps);
+                   roleData.put(Role.SUPPORT, newSupports);
+                   dataSnapshotLabel = newLabel + "（AI 更新于 " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm")) + "）";
+                   subtitleLabel.setText("当前数据：" + dataSnapshotLabel);
+                   selectedHero = getSortedHeroes(activeRoleFilter == RoleFilter.ALL ? Role.TANK : activeRoleFilter.mappedRole).get(0);
+                   refreshHeroListUI();
+                   updateDetailPanel();
+                   setStatus("AI 榜单更新完成：" + newLabel);
+               });
+           } catch (Exception ex) {
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   setStatus("AI 更新榜单失败：" + ex.getMessage());
+                   JOptionPane.showMessageDialog(
+                           OverwatchMetaRankPanel.this,
+                           "AI 更新榜单失败：\n" + ex.getMessage(),
+                           "更新失败",
+                           JOptionPane.ERROR_MESSAGE
+                   );
+               });
+           } finally {
+               aiBusy.set(false);
+               SwingUtilities.invokeLater(() -> {
+                   if (!closed) {
+                       setAiButtonsEnabled(true);
+                   }
+               });
+           }
+       });
+  }
+
+  private List<HeroEntry> parseRoleArray(Role role, JSONArray arr) {
+  List<HeroEntry> result = new ArrayList<>();
+  if (arr == null) {
+  return result;
+  }
+  int limit = Math.min(arr.length(), 5);
+  for (int i = 0; i < limit; i++) {
+  JSONObject obj = arr.optJSONObject(i);
+  if (obj == null) {
+  continue;
+  }
+  String name = sanitizeText(obj.optString("name", "未知英雄"));
+  String enName = sanitizeText(obj.optString("enName", ""));
+  String tier = sanitizeText(obj.optString("tier", "S"));
+  double winRate = clampDouble(obj.optDouble("winRate", 51.0), 40.0, 65.0);
+  double proPick = clampDouble(obj.optDouble("proPickRate", 12.0), 1.0, 60.0);
+  int strength = clampInt(obj.optInt("strengthScore", 90), 60, 100);
+  String archetype = sanitizeText(obj.optString("archetype", "版本强势"));
+  String summary = sanitizeText(obj.optString("summary", "当前版本综合表现突出。"));
+  String strengths = sanitizeText(obj.optString("strengths", "技能机制契合当前版本节奏。"));
+  String synergies = sanitizeText(obj.optString("synergies", "百搭主流体系"));
+  String counters = sanitizeText(obj.optString("counters", "注意规避强控与爆发集火"));
+  String bestMaps = sanitizeText(obj.optString("bestMaps", "全图通用"));
+  String tips = sanitizeText(obj.optString("tips", "把控技能冷却与团战进场时机。"));
+
+           result.add(new HeroEntry(role, name, enName, tier, winRate, proPick, strength,
+                   archetype, summary, strengths, synergies, counters, bestMaps, tips));
+       }
+       return result;
+  }
+
+  private void triggerAiHeroGuide() {
+  if (selectedHero == null) {
+  setStatus("请先在左侧选择一位英雄");
+  return;
+  }
+  if (!checkAiReadyWithPrompt()) {
+  return;
+  }
+  if (!aiBusy.compareAndSet(false, true)) {
+  setStatus("已有 AI 任务正在执行，请稍候...");
+  return;
+  }
+
+       HeroEntry target = selectedHero;
+       setAiButtonsEnabled(false);
+       aiOutputArea.setText("正在为「" + target.name() + "」生成深度实战攻略，请稍候...");
+       setStatus("正在请求 AI 生成「" + target.name() + "」上分攻略...");
+
+       executor.submit(() -> {
+           try {
+               String sys = "你是守望先锋职业战队教练，回答简洁干练、分点清晰，严禁使用 Emoji 表情符号。";
+               String prompt = String.format(
+                       "请针对当前版本的 %s（%s，位置：%s，胜率：%.1f%%，职业使用率：%.1f%%），给出可直接用于排位上分的简明攻略，包含：\n"
+                               + "1. 核心技能循环与关键细节\n"
+                               + "2. 推荐威能（Perk）或打法思路侧重\n"
+                               + "3. 面对天敌阵容时的应对策略\n"
+                               + "4. 一套最佳 5v5 阵容推荐",
+                       target.name(), target.enName(), target.role().displayName, target.winRate(), target.proPickRate()
+               );
+               String reply = GlobalAiService.chat(sys, prompt, false, 90000);
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   aiOutputArea.setText("【" + target.name() + " 深度上分攻略】\n\n" + sanitizeText(reply));
+                   aiOutputArea.setCaretPosition(0);
+                   setStatus("已生成「" + target.name() + "」实战攻略");
+               });
+           } catch (Exception ex) {
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   aiOutputArea.setText("生成失败：" + ex.getMessage());
+                   setStatus("AI 攻略生成失败");
+               });
+           } finally {
+               aiBusy.set(false);
+               SwingUtilities.invokeLater(() -> {
+                   if (!closed) {
+                       setAiButtonsEnabled(true);
+                   }
+               });
+           }
+       });
+  }
+
+  private void triggerAiCompAnalysis() {
+  if (!checkAiReadyWithPrompt()) {
+  return;
+  }
+  String question = aiPromptField.getText() == null ? "" : aiPromptField.getText().trim();
+  if (question.isEmpty()) {
+  setStatus("请先在输入框中填写敌方阵容或对局场景");
+  return;
+  }
+  if (!aiBusy.compareAndSet(false, true)) {
+  setStatus("已有 AI 任务正在执行，请稍候...");
+  return;
+  }
+
+       String rosterBrief = buildCompactRosterSummary();
+       setAiButtonsEnabled(false);
+       aiOutputArea.setText("正在结合当前 TOP 5 版本榜单分析阵容克制方案，请稍候...");
+       setStatus("正在请求 AI 进行阵容克制分析...");
+
+       executor.submit(() -> {
+           try {
+               String sys = "你是守望先锋职业赛事BP与阵容分析师。请优先从当前版本的强势英雄池中给出针对性反制方案，逻辑清晰、直击痛点，严禁使用 Emoji 表情符号。";
+               String prompt = "当前版本三位置 TOP 5 英雄池参考：\n" + rosterBrief + "\n用户对局问题：" + question
+                       + "\n\n请给出：\n1. 推荐反制阵容（1坦克 + 2输出 + 2奶妈）\n2. 关键对位克制逻辑\n3. 团战执行优先级";
+               String reply = GlobalAiService.chat(sys, prompt, false, 90000);
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   aiOutputArea.setText("【AI 阵容克制分析】\n\n" + sanitizeText(reply));
+                   aiOutputArea.setCaretPosition(0);
+                   setStatus("阵容克制分析已完成");
+               });
+           } catch (Exception ex) {
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   aiOutputArea.setText("分析失败：" + ex.getMessage());
+                   setStatus("AI 阵容分析失败");
+               });
+           } finally {
+               aiBusy.set(false);
+               SwingUtilities.invokeLater(() -> {
+                   if (!closed) {
+                       setAiButtonsEnabled(true);
+                   }
+               });
+           }
+       });
+  }
+
+  private void setAiButtonsEnabled(boolean enabled) {
+  btnAiRefresh.setEnabled(enabled);
+  btnAiHeroGuide.setEnabled(enabled);
+  btnAiCompAnalysis.setEnabled(enabled);
+  }
+
+  private String buildCompactRosterSummary() {
+  StringBuilder sb = new StringBuilder();
+  for (Role role : Role.values()) {
+  sb.append(role.displayName).append("：");
+  List<HeroEntry> list = getSortedHeroes(role);
+  for (int i = 0; i < list.size(); i++) {
+  HeroEntry h = list.get(i);
+  sb.append(h.name()).append("(").append(h.tier()).append(")");
+  if (i < list.size() - 1) {
+  sb.append("、");
+  }
+  }
+  sb.append("\n");
+  }
+  return sb.toString();
+  }
+
+  private void copyRankingToClipboard() {
+  StringBuilder sb = new StringBuilder();
+  sb.append("守望先锋版本强势英雄排行（坦克 / 输出 / 奶妈 TOP 5）\n");
+  sb.append("数据基准：").append(dataSnapshotLabel).append("\n");
+  sb.append("排序方式：").append(activeSortMode.label).append("\n");
+  sb.append("==================================================\n\n");
+
+       for (Role role : Role.values()) {
+           sb.append("【").append(role.displayName).append(" TOP 5】\n");
+           List<HeroEntry> list = getSortedHeroes(role);
+           for (int i = 0; i < list.size(); i++) {
+               HeroEntry h = list.get(i);
+               sb.append(String.format(
+                       "%d. %s (%s) | 梯度:%s | 胜率:%.1f%% | 职业使用率:%.1f%% | 综合强度:%d | 定位:%s\n   评述：%s\n",
+                       i + 1, h.name(), h.enName(), h.tier(), h.winRate(), h.proPickRate(), h.strengthScore(),
+                       h.archetype(), h.summary()
+               ));
+           }
+           sb.append("\n");
+       }
+
+       Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(sb.toString()), null);
+       setStatus("已将完整三位置 TOP 5 英雄榜单复制到剪贴板");
+  }
+
+  private void exportToExcel() {
+  JFileChooser chooser = new JFileChooser();
+  chooser.setDialogTitle("导出守望先锋版本强势英雄排行 Excel");
+  chooser.setFileFilter(new FileNameExtensionFilter("Excel 工作簿 (*.xlsx)", "xlsx"));
+  String defaultName = "守望先锋版本英雄排行_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmm")) + ".xlsx";
+  chooser.setSelectedFile(new File(defaultName));
+
+       if (chooser.showSaveDialog(this) != JFileChooser.APPROVE_OPTION) {
+           return;
+       }
+       File target = chooser.getSelectedFile();
+       if (!target.getName().toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
+           target = new File(target.getParentFile(), target.getName() + ".xlsx");
+       }
+       final File outFile = target;
+
+       // 拷贝当前快照数据供后台线程导出
+       Map<Role, List<HeroEntry>> snapshot = new EnumMap<>(Role.class);
+       for (Role role : Role.values()) {
+           snapshot.put(role, getSortedHeroes(role));
+       }
+       final String labelSnapshot = dataSnapshotLabel;
+
+       btnExportExcel.setEnabled(false);
+       setStatus("正在导出 Excel 文件：" + outFile.getName() + " ...");
+
+       executor.submit(() -> {
+           try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+               CellStyle titleStyle = createPoiHeaderStyle(workbook, IndexedColors.DARK_BLUE.getIndex(), true);
+               CellStyle headerStyle = createPoiHeaderStyle(workbook, IndexedColors.GREY_80_PERCENT.getIndex(), true);
+               CellStyle dataStyle = createPoiDataStyle(workbook);
+
+               // 总览页
+               Sheet allSheet = workbook.createSheet("全位置TOP15总览");
+               writeSheetTitle(allSheet, "守望先锋版本强势英雄排行（" + labelSnapshot + "）", titleStyle);
+               writeTableHeader(allSheet, 1, headerStyle);
+               int rowIdx = 2;
+               for (Role role : Role.values()) {
+                   List<HeroEntry> list = snapshot.getOrDefault(role, List.of());
+                   for (int i = 0; i < list.size(); i++) {
+                       writeHeroRow(allSheet, rowIdx++, i + 1, list.get(i), dataStyle);
+                   }
+               }
+               applyColumnWidths(allSheet);
+
+               // 分位置页签
+               for (Role role : Role.values()) {
+                   Sheet sheet = workbook.createSheet(role.sheetName);
+                   writeSheetTitle(sheet, role.displayName + " TOP 5（" + labelSnapshot + "）", titleStyle);
+                   writeTableHeader(sheet, 1, headerStyle);
+                   List<HeroEntry> list = snapshot.getOrDefault(role, List.of());
+                   for (int i = 0; i < list.size(); i++) {
+                       writeHeroRow(sheet, i + 2, i + 1, list.get(i), dataStyle);
+                   }
+                   applyColumnWidths(sheet);
+               }
+
+               try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                   workbook.write(fos);
+               }
+
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   setStatus("Excel 导出成功：" + outFile.getAbsolutePath());
+                   JOptionPane.showMessageDialog(
+                           OverwatchMetaRankPanel.this,
+                           "已成功导出排行报表：\n" + outFile.getAbsolutePath(),
+                           "导出完成",
+                           JOptionPane.INFORMATION_MESSAGE
+                   );
+               });
+           } catch (Exception ex) {
+               SwingUtilities.invokeLater(() -> {
+                   if (closed) {
+                       return;
+                   }
+                   setStatus("导出 Excel 失败：" + ex.getMessage());
+                   JOptionPane.showMessageDialog(
+                           OverwatchMetaRankPanel.this,
+                           "导出 Excel 失败：\n" + ex.getMessage(),
+                           "导出错误",
+                           JOptionPane.ERROR_MESSAGE
+                   );
+               });
+           } finally {
+               SwingUtilities.invokeLater(() -> {
+                   if (!closed) {
+                       btnExportExcel.setEnabled(true);
+                   }
+               });
+           }
+       });
+  }
+
+  private CellStyle createPoiHeaderStyle(XSSFWorkbook wb, short bgIndex, boolean bold) {
+  CellStyle style = wb.createCellStyle();
+  style.setFillForegroundColor(bgIndex);
+  style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
+  style.setAlignment(HorizontalAlignment.CENTER);
+  style.setVerticalAlignment(VerticalAlignment.CENTER);
+  style.setBorderBottom(BorderStyle.THIN);
+  style.setBorderTop(BorderStyle.THIN);
+  style.setBorderLeft(BorderStyle.THIN);
+  style.setBorderRight(BorderStyle.THIN);
+  org.apache.poi.ss.usermodel.Font font = wb.createFont();
+  font.setFontName("Microsoft YaHei");
+  font.setBold(bold);
+  font.setColor(IndexedColors.WHITE.getIndex());
+  font.setFontHeightInPoints((short) 11);
+  style.setFont(font);
+  return style;
+  }
+
+  private CellStyle createPoiDataStyle(XSSFWorkbook wb) {
+  CellStyle style = wb.createCellStyle();
+  style.setVerticalAlignment(VerticalAlignment.CENTER);
+  style.setWrapText(true);
+  style.setBorderBottom(BorderStyle.THIN);
+  style.setBorderTop(BorderStyle.THIN);
+  style.setBorderLeft(BorderStyle.THIN);
+  style.setBorderRight(BorderStyle.THIN);
+  org.apache.poi.ss.usermodel.Font font = wb.createFont();
+  font.setFontName("Microsoft YaHei");
+  font.setFontHeightInPoints((short) 10);
+  style.setFont(font);
+  return style;
+  }
+
+  private void writeSheetTitle(Sheet sheet, String text, CellStyle style) {
+  Row row = sheet.createRow(0);
+  row.setHeightInPoints(26);
+  Cell cell = row.createCell(0);
+  cell.setCellValue(text);
+  cell.setCellStyle(style);
+  }
+
+  private void writeTableHeader(Sheet sheet, int rowIdx, CellStyle style) {
+  String[] headers = {
+  "位置", "排名", "英雄中文名", "英文名", "梯度",
+  "版本胜率(%)", "职业使用率(%)", "综合强度", "核心定位",
+  "版本评述", "推荐搭档", "克制与畏惧", "强势地图", "实战上分要点"
+  };
+  Row row = sheet.createRow(rowIdx);
+  row.setHeightInPoints(22);
+  for (int i = 0; i < headers.length; i++) {
+  Cell c = row.createCell(i);
+  c.setCellValue(headers[i]);
+  c.setCellStyle(style);
+  }
+  }
+
+  private void writeHeroRow(Sheet sheet, int rowIdx, int rank, HeroEntry h, CellStyle style) {
+  Row row = sheet.createRow(rowIdx);
+  row.setHeightInPoints(38);
+  Object[] values = {
+  h.role().displayName, rank, h.name(), h.enName(), h.tier(),
+  h.winRate(), h.proPickRate(), h.strengthScore(), h.archetype(),
+  h.summary(), h.synergies(), h.counters(), h.bestMaps(), h.tips()
+  };
+  for (int i = 0; i < values.length; i++) {
+  Cell c = row.createCell(i);
+  if (values[i] instanceof Number num) {
+  c.setCellValue(num.doubleValue());
+  } else {
+  c.setCellValue(String.valueOf(values[i]));
+  }
+  c.setCellStyle(style);
+  }
+  }
+
+  private void applyColumnWidths(Sheet sheet) {
+  int[] widths = {14, 7, 14, 18, 8, 13, 14, 10, 18, 34, 24, 28, 22, 36};
+  for (int i = 0; i < widths.length; i++) {
+  sheet.setColumnWidth(i, widths[i] * 256);
+  }
+  }
+
+  private void setStatus(String text) {
+  statusLabel.setText(text);
+  }
+
+  private JLabel createFieldLabel(String text) {
+  JLabel lbl = new JLabel(text);
+  lbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+  lbl.setForeground(TEXT_SECONDARY);
+  return lbl;
+  }
+
+  private JTextArea createTransparentTextArea(int fontSize) {
+  JTextArea area = new JTextArea();
+  area.setEditable(false);
+  area.setOpaque(false);
+  area.setLineWrap(true);
+  area.setWrapStyleWord(true);
+  area.setFont(FontUtils.getChineseFont(Font.PLAIN, fontSize));
+  area.setForeground(TEXT_PRIMARY);
+  area.setBorder(new EmptyBorder(8, 10, 8, 10));
+  return area;
+  }
+
+  private void configureTransparentScrollPane(JScrollPane sp) {
+  sp.setOpaque(false);
+  sp.getViewport().setOpaque(false);
+  sp.getViewport().setScrollMode(JViewport.SIMPLE_SCROLL_MODE);
+  sp.setBorder(BorderFactory.createEmptyBorder());
+  sp.getVerticalScrollBar().setUnitIncrement(18);
+  }
+
+  private static String sanitizeText(String raw) {
+  if (raw == null) {
+  return "";
+  }
+  StringBuilder sb = new StringBuilder(raw.length());
+  raw.codePoints().forEach(cp -> {
+  // 过滤 Emoji 与代理项以外的增补平面符号，避免 Swing 字体出现方块乱码
+  if (cp <= 0xFFFF && !(cp >= 0x2600 && cp <= 0x27BF)) {
+  sb.append((char) cp);
+  }
+  });
+  return sb.toString().trim();
+  }
+
+  private static double clampDouble(double val, double min, double max) {
+  return Math.max(min, Math.min(max, val));
+  }
+
+  private static int clampInt(int val, int min, int max) {
+  return Math.max(min, Math.min(max, val));
+  }
+
+  @Override
+  public void close() {
+  closed = true;
+  executor.shutdownNow();
+  }
+
+  // ==================== 数据模型与枚举 ====================
+
+  private enum Role {
+  TANK("重装 / 坦克", "重装坦克TOP5", COLOR_TANK),
+  DPS("输出 / C位", "输出C位TOP5", COLOR_DPS),
+  SUPPORT("支援 / 奶妈", "支援奶妈TOP5", COLOR_SUPPORT);
+
+       final String displayName;
+       final String sheetName;
+       final Color accentColor;
+
+       Role(String displayName, String sheetName, Color accentColor) {
+           this.displayName = displayName;
+           this.sheetName = sheetName;
+           this.accentColor = accentColor;
+       }
+  }
+
+  private enum RoleFilter {
+  ALL("全部位置 (15)", null, COLOR_ALL),
+  TANK("坦克 TOP 5", Role.TANK, COLOR_TANK),
+  DPS("输出 TOP 5", Role.DPS, COLOR_DPS),
+  SUPPORT("奶妈 TOP 5", Role.SUPPORT, COLOR_SUPPORT);
+
+       final String displayName;
+       final Role mappedRole;
+       final Color accentColor;
+
+       RoleFilter(String displayName, Role mappedRole, Color accentColor) {
+           this.displayName = displayName;
+           this.mappedRole = mappedRole;
+           this.accentColor = accentColor;
+       }
+  }
+
+  private enum SortMode {
+  STRENGTH("综合强度降序"),
+  WIN_RATE("版本胜率降序"),
+  PRO_PICK("职业使用率降序");
+
+       final String label;
+
+       SortMode(String label) {
+           this.label = label;
+       }
+
+       @Override
+       public String toString() {
+           return label;
+       }
+  }
+
+  private record HeroEntry(
+  Role role,
+  String name,
+  String enName,
+  String tier,
+  double winRate,
+  double proPickRate,
+  int strengthScore,
+  String archetype,
+  String summary,
+  String strengths,
+  String synergies,
+  String counters,
+  String bestMaps,
+  String tips
+  ) {
+  }
+
+  // ==================== 自定义深色玻璃 UI 组件 ====================
+
+  private static final class TranslucentPanel extends JPanel {
+  private final Color fillColor;
+  private final Color borderColor;
+  private final int arc;
+
+       TranslucentPanel(java.awt.LayoutManager layout, Color fillColor, Color borderColor, int arc) {
+           super(layout);
+           this.fillColor = fillColor;
+           this.borderColor = borderColor;
+           this.arc = arc;
+           setOpaque(false);
+       }
+
+       @Override
+       protected void paintComponent(Graphics g) {
+           Graphics2D g2 = (Graphics2D) g.create();
+           g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+           g2.setColor(fillColor);
+           g2.fillRoundRect(0, 0, getWidth(), getHeight(), arc, arc);
+           if (borderColor != null) {
+               g2.setColor(borderColor);
+               g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, arc, arc);
+           }
+           g2.dispose();
+           super.paintComponent(g);
+       }
+  }
+
+  private static final class ScrollableListPanel extends JPanel implements Scrollable {
+  @Override
+  public Dimension getPreferredScrollableViewportSize() {
+  return getPreferredSize();
+  }
+
+       @Override
+       public int getScrollableUnitIncrement(Rectangle visibleRect, int orientation, int direction) {
+           return 24;
+       }
+
+       @Override
+       public int getScrollableBlockIncrement(Rectangle visibleRect, int orientation, int direction) {
+           return 120;
+       }
+
+       @Override
+       public boolean getScrollableTracksViewportWidth() {
+           return true;
+       }
+
+       @Override
+       public boolean getScrollableTracksViewportHeight() {
+           return false;
+       }
+  }
+
+  private static final class RoleTabButton extends JButton {
+  private final Color accentColor;
+  private boolean selectedTab = false;
+  private boolean hovered = false;
+
+       RoleTabButton(String text, Color accentColor) {
+           super(text);
+           this.accentColor = accentColor;
+           setOpaque(false);
+           setContentAreaFilled(false);
+           setBorderPainted(false);
+           setFocusPainted(false);
+           setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+           setForeground(TEXT_PRIMARY);
+           setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+           setBorder(new EmptyBorder(6, 14, 6, 14));
+
+           addMouseListener(new MouseAdapter() {
+               @Override
+               public void mouseEntered(MouseEvent e) {
+                   hovered = true;
+                   repaint();
+               }
+
+               @Override
+               public void mouseExited(MouseEvent e) {
+                   hovered = false;
+                   repaint();
+               }
+           });
+       }
+
+       void setSelectedTab(boolean selected) {
+           this.selectedTab = selected;
+           setForeground(selected ? Color.WHITE : TEXT_SECONDARY);
+           repaint();
+       }
+
+       @Override
+       protected void paintComponent(Graphics g) {
+           Graphics2D g2 = (Graphics2D) g.create();
+           g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+           Color bg;
+           Color border;
+           if (selectedTab) {
+               bg = new Color(accentColor.getRed(), accentColor.getGreen(), accentColor.getBlue(), 195);
+               border = new Color(255, 255, 255, 90);
+           } else if (hovered) {
+               bg = new Color(255, 255, 255, 32);
+               border = new Color(255, 255, 255, 50);
+           } else {
+               bg = new Color(255, 255, 255, 16);
+               border = BORDER_SUBTLE;
+           }
+           g2.setColor(bg);
+           g2.fillRoundRect(0, 0, getWidth(), getHeight(), 14, 14);
+           g2.setColor(border);
+           g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, 14, 14);
+           g2.dispose();
+           super.paintComponent(g);
+       }
+  }
+
+  private static final class DarkComboRenderer extends DefaultListCellRenderer {
+  @Override
+  public Component getListCellRendererComponent(JList<?> list, Object value, int index,
+  boolean isSelected, boolean cellHasFocus) {
+  JLabel lbl = (JLabel) super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+  lbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+  lbl.setBorder(new EmptyBorder(4, 8, 4, 8));
+  return lbl;
+  }
+  }
+
+  private static final class HeroCardPanel extends JPanel {
+  private final HeroEntry hero;
+  private final boolean selected;
+  private boolean hovered = false;
+
+       HeroCardPanel(HeroEntry hero, int rank, boolean selected) {
+           this.hero = hero;
+           this.selected = selected;
+           setOpaque(false);
+           setLayout(new BorderLayout(10, 6));
+           setBorder(new EmptyBorder(10, 16, 10, 14));
+           setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+
+           // 顶行：排名 + 英雄名 + 定位标签 + 梯度徽章
+           JPanel topRow = new JPanel(new BorderLayout(8, 0));
+           topRow.setOpaque(false);
+
+           JPanel leftInfo = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+           leftInfo.setOpaque(false);
+
+           JLabel rankLbl = new JLabel("#" + rank);
+           rankLbl.setFont(FontUtils.getChineseFont(Font.BOLD, 16));
+           rankLbl.setForeground(rank == 1 ? TIER_S_PLUS : TEXT_PRIMARY);
+
+           JLabel nameLbl = new JLabel(hero.name());
+           nameLbl.setFont(FontUtils.getChineseFont(Font.BOLD, 15));
+           nameLbl.setForeground(TEXT_PRIMARY);
+
+           JLabel enLbl = new JLabel(hero.enName());
+           enLbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+           enLbl.setForeground(TEXT_MUTED);
+
+           JLabel archetypeLbl = new JLabel("[" + hero.archetype() + "]");
+           archetypeLbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+           archetypeLbl.setForeground(hero.role().accentColor.brighter());
+
+           leftInfo.add(rankLbl);
+           leftInfo.add(nameLbl);
+           leftInfo.add(enLbl);
+           leftInfo.add(archetypeLbl);
+
+           Color tierBg = getTierColor(hero.tier());
+           TranslucentPanel tierPill = new TranslucentPanel(
+                   new BorderLayout(),
+                   new Color(tierBg.getRed(), tierBg.getGreen(), tierBg.getBlue(), 215),
+                   new Color(255, 255, 255, 75),
+                   10
+           );
+           tierPill.setPreferredSize(new Dimension(44, 24));
+           JLabel tierLbl = new JLabel(hero.tier(), SwingConstants.CENTER);
+           tierLbl.setFont(FontUtils.getChineseFont(Font.BOLD, 12));
+           tierLbl.setForeground(Color.WHITE);
+           tierPill.add(tierLbl, BorderLayout.CENTER);
+
+           topRow.add(leftInfo, BorderLayout.CENTER);
+           topRow.add(tierPill, BorderLayout.EAST);
+
+           // 中行：三项核心可视化进度条
+           JPanel metricRow = new JPanel(new GridLayout(1, 3, 10, 0));
+           metricRow.setOpaque(false);
+           metricRow.add(new MetricBarWidget("版本胜率", String.format("%.1f%%", hero.winRate()),
+                   normalizeRange(hero.winRate(), 45.0, 58.0), METRIC_WIN));
+           metricRow.add(new MetricBarWidget("职业使用率", String.format("%.1f%%", hero.proPickRate()),
+                   normalizeRange(hero.proPickRate(), 0.0, 32.0), METRIC_PRO));
+           metricRow.add(new MetricBarWidget("综合强度", hero.strengthScore() + " / 100",
+                   normalizeRange(hero.strengthScore(), 70.0, 100.0), METRIC_STRENGTH));
+
+           // 底行：一句话点评
+           JLabel summaryLbl = new JLabel(hero.summary());
+           summaryLbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+           summaryLbl.setForeground(TEXT_SECONDARY);
+
+           add(topRow, BorderLayout.NORTH);
+           add(metricRow, BorderLayout.CENTER);
+           add(summaryLbl, BorderLayout.SOUTH);
+
+           addMouseListener(new MouseAdapter() {
+               @Override
+               public void mouseEntered(MouseEvent e) {
+                   hovered = true;
+                   repaint();
+               }
+
+               @Override
+               public void mouseExited(MouseEvent e) {
+                   hovered = false;
+                   repaint();
+               }
+           });
+       }
+
+       private static double normalizeRange(double val, double min, double max) {
+           if (max <= min) {
+               return 0.5;
+           }
+           return Math.max(0.08, Math.min(1.0, (val - min) / (max - min)));
+       }
+
+       private static Color getTierColor(String tier) {
+           if (tier != null && tier.toUpperCase(Locale.ROOT).startsWith("S+")) {
+               return TIER_S_PLUS;
+           }
+           if (tier != null && tier.toUpperCase(Locale.ROOT).startsWith("S")) {
+               return TIER_S;
+           }
+           return TIER_A_PLUS;
+       }
+
+       @Override
+       protected void paintComponent(Graphics g) {
+           Graphics2D g2 = (Graphics2D) g.create();
+           g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+
+           Color bg = selected ? CARD_SELECTED_BG : (hovered ? CARD_HOVER_BG : CARD_BG);
+           g2.setColor(bg);
+           g2.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
+
+           // 左侧位置色条
+           g2.setColor(hero.role().accentColor);
+           g2.fillRoundRect(0, 6, 4, getHeight() - 12, 4, 4);
+
+           // 边框
+           if (selected) {
+               g2.setStroke(new BasicStroke(1.6f));
+               g2.setColor(hero.role().accentColor);
+           } else {
+               g2.setStroke(new BasicStroke(1.0f));
+               g2.setColor(hovered ? new Color(255, 255, 255, 65) : BORDER_SUBTLE);
+           }
+           g2.drawRoundRect(1, 1, getWidth() - 3, getHeight() - 3, 12, 12);
+
+           g2.dispose();
+           super.paintComponent(g);
+       }
+  }
+
+  private static final class MetricBarWidget extends JPanel {
+  private final double ratio;
+  private final Color barColor;
+
+       MetricBarWidget(String title, String valueText, double ratio, Color barColor) {
+           this.ratio = ratio;
+           this.barColor = barColor;
+           setOpaque(false);
+           setLayout(new BorderLayout(0, 4));
+           setPreferredSize(new Dimension(110, 34));
+
+           JPanel labelRow = new JPanel(new BorderLayout());
+           labelRow.setOpaque(false);
+
+           JLabel tLbl = new JLabel(title);
+           tLbl.setFont(FontUtils.getChineseFont(Font.PLAIN, 11));
+           tLbl.setForeground(TEXT_MUTED);
+
+           JLabel vLbl = new JLabel(valueText);
+           vLbl.setFont(FontUtils.getChineseFont(Font.BOLD, 12));
+           vLbl.setForeground(TEXT_PRIMARY);
+
+           labelRow.add(tLbl, BorderLayout.WEST);
+           labelRow.add(vLbl, BorderLayout.EAST);
+           add(labelRow, BorderLayout.NORTH);
+
+           JPanel barCanvas = new JPanel() {
+               @Override
+               protected void paintComponent(Graphics g) {
+                   Graphics2D g2 = (Graphics2D) g.create();
+                   g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                   int w = getWidth();
+                   int h = 6;
+                   int y = (getHeight() - h) / 2;
+                   g2.setColor(new Color(255, 255, 255, 26));
+                   g2.fillRoundRect(0, y, w, h, 6, 6);
+                   int fillW = Math.max(6, (int) Math.round(w * MetricBarWidget.this.ratio));
+                   g2.setColor(MetricBarWidget.this.barColor);
+                   g2.fillRoundRect(0, y, fillW, h, 6, 6);
+                   g2.dispose();
+               }
+           };
+           barCanvas.setOpaque(false);
+           barCanvas.setPreferredSize(new Dimension(100, 10));
+           add(barCanvas, BorderLayout.SOUTH);
+       }
+  }
+
+  /**
+    * 同位置 TOP 5 横向柱状对比图（纯 Graphics2D 抗锯齿绘制）
+      */
+      private static final class RoleComparisonChartPanel extends JPanel {
+      private Role role = Role.TANK;
+      private List<HeroEntry> entries = List.of();
+      private HeroEntry highlighted;
+      private SortMode sortMode = SortMode.STRENGTH;
+
+      RoleComparisonChartPanel() {
+      setOpaque(false);
+      }
+
+      void updateChart(Role role, List<HeroEntry> entries, HeroEntry highlighted, SortMode sortMode) {
+      this.role = role;
+      this.entries = entries;
+      this.highlighted = highlighted;
+      this.sortMode = sortMode;
+      repaint();
+      }
+
+      @Override
+      protected void paintComponent(Graphics g) {
+      Graphics2D g2 = (Graphics2D) g.create();
+      g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+      g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+
+           int w = getWidth();
+           int h = getHeight();
+
+           // 背景圆角卡片
+           g2.setColor(SUB_PANEL_BG);
+           g2.fillRoundRect(0, 0, w, h, 10, 10);
+           g2.setColor(BORDER_SUBTLE);
+           g2.drawRoundRect(0, 0, w - 1, h - 1, 10, 10);
+
+           String metricTitle = switch (sortMode) {
+               case STRENGTH -> "综合强度评分 (满分100)";
+               case WIN_RATE -> "版本胜率 (%)";
+               case PRO_PICK -> "职业队使用率 (%)";
+           };
+           Color metricColor = switch (sortMode) {
+               case STRENGTH -> METRIC_STRENGTH;
+               case WIN_RATE -> METRIC_WIN;
+               case PRO_PICK -> METRIC_PRO;
+           };
+
+           g2.setFont(FontUtils.getChineseFont(Font.BOLD, 12));
+           g2.setColor(TEXT_SECONDARY);
+           g2.drawString("同位置 TOP 5 对比：" + role.displayName + " - " + metricTitle, 12, 22);
+
+           if (entries.isEmpty()) {
+               g2.dispose();
+               return;
+           }
+
+           int startY = 34;
+           int count = Math.min(entries.size(), 5);
+           int rowHeight = Math.max(22, (h - startY - 10) / count);
+           int labelW = 84;
+           int valueW = 54;
+           int barX = 12 + labelW;
+           int barMaxW = Math.max(60, w - barX - valueW - 14);
+
+           double maxVal = switch (sortMode) {
+               case STRENGTH -> 100.0;
+               case WIN_RATE -> 60.0;
+               case PRO_PICK -> {
+                   double m = 30.0;
+                   for (HeroEntry e : entries) {
+                       m = Math.max(m, e.proPickRate());
+                   }
+                   yield m;
+               }
+           };
+
+           Font nameFont = FontUtils.getChineseFont(Font.PLAIN, 12);
+           Font boldFont = FontUtils.getChineseFont(Font.BOLD, 12);
+
+           for (int i = 0; i < count; i++) {
+               HeroEntry item = entries.get(i);
+               boolean isCurrent = item == highlighted;
+               int y = startY + i * rowHeight;
+               int barH = 12;
+               int barY = y + (rowHeight - barH) / 2;
+
+               g2.setFont(isCurrent ? boldFont : nameFont);
+               g2.setColor(isCurrent ? Color.WHITE : TEXT_SECONDARY);
+               FontMetrics fm = g2.getFontMetrics();
+               int textY = barY + ((barH - fm.getHeight()) / 2) + fm.getAscent();
+               g2.drawString((i + 1) + ". " + item.name(), 12, textY);
+
+               // 轨道背景
+               g2.setColor(new Color(255, 255, 255, 20));
+               g2.fillRoundRect(barX, barY, barMaxW, barH, 6, 6);
+
+               double rawVal = switch (sortMode) {
+                   case STRENGTH -> item.strengthScore();
+                   case WIN_RATE -> item.winRate();
+                   case PRO_PICK -> item.proPickRate();
+               };
+               double ratio = Math.max(0.06, Math.min(1.0, rawVal / maxVal));
+               int fillW = Math.max(8, (int) Math.round(barMaxW * ratio));
+
+               g2.setColor(isCurrent ? role.accentColor : new Color(metricColor.getRed(), metricColor.getGreen(), metricColor.getBlue(), 165));
+               g2.fillRoundRect(barX, barY, fillW, barH, 6, 6);
+
+               String valStr = sortMode == SortMode.STRENGTH
+                       ? String.valueOf(item.strengthScore())
+                       : String.format("%.1f%%", rawVal);
+               g2.setColor(isCurrent ? Color.WHITE : TEXT_SECONDARY);
+               g2.drawString(valStr, barX + barMaxW + 8, textY);
+           }
+
+           g2.dispose();
+      }
+      }
+      }
