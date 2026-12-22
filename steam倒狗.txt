@@ -1,0 +1,1579 @@
+import org.json.JSONArray;
+import org.json.JSONObject;
+import tukuai.core.ai.GlobalAiService;
+import tukuai.ui.kit.ActionButton;
+import tukuai.ui.kit.FontUtils;
+import tukuai.ui.kit.GlassPanel;
+import tukuai.ui.kit.GlassTextField;
+
+import javax.swing.*;
+import javax.swing.border.EmptyBorder;
+import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
+import javax.swing.table.JTableHeader;
+import javax.swing.table.TableRowSorter;
+import java.awt.*;
+import java.awt.datatransfer.StringSelection;
+import java.awt.event.MouseAdapter;
+import java.awt.event.MouseEvent;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetSocketAddress;
+import java.net.ProxySelector;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
+
+    private static final Color TEXT_PRIMARY = new Color(235, 240, 248);
+    private static final Color TEXT_MUTED = new Color(165, 178, 196);
+    private static final Color BG_DARK_SURFACE = new Color(24, 29, 38);
+    private static final Color BG_TABLE_EVEN = new Color(26, 31, 41);
+    private static final Color BG_TABLE_ODD = new Color(32, 39, 51);
+    private static final Color BG_TABLE_HEADER = new Color(20, 25, 33);
+    private static final Color BG_TABLE_SELECTED = new Color(46, 68, 96);
+    private static final Color COLOR_BORDER = new Color(58, 69, 86);
+    private static final Color COLOR_PROFIT = new Color(96, 214, 146);
+    private static final Color COLOR_LOSS = new Color(238, 114, 114);
+    private static final Color COLOR_WARN = new Color(242, 196, 100);
+    private static final Color COLOR_INFO = new Color(120, 190, 255);
+
+    private static final String USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+    private final GlassTextField minPriceField = new GlassTextField();
+    private final GlassTextField maxPriceField = new GlassTextField();
+    private final GlassTextField keywordField = new GlassTextField();
+    private final JComboBox<Integer> limitCombo = new JComboBox<>(new Integer[]{8, 12, 15, 20});
+
+    private final ActionButton scanBtn = new ActionButton("开始抓取");
+    private final ActionButton aiBtn = new ActionButton("AI 选品分析");
+    private final ActionButton configBtn = new ActionButton("连接配置");
+
+    private final JLabel statusLabel = new JLabel("就绪：设置价格区间后点击开始抓取");
+    private final JTextArea aiOutputArea = new JTextArea();
+
+    private final SkinTableModel tableModel = new SkinTableModel();
+    private final JTable resultTable = new JTable(tableModel);
+    private final TableRowSorter<SkinTableModel> rowSorter = new TableRowSorter<>(tableModel);
+
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicBoolean scanning = new AtomicBoolean(false);
+    private final AtomicBoolean aiRunning = new AtomicBoolean(false);
+
+    private volatile Thread scanThread;
+    private volatile Thread aiThread;
+
+    // 连接配置：BUFF 强制直连；Steam 留空时自动读取 Windows 系统代理，也可手动指定如 127.0.0.1:7890
+    private volatile String buffCookie = "";
+    private volatile String steamProxy = "";
+
+    public BuffSteamArbitragePanel() {
+        setOpaque(false);
+        setLayout(new BorderLayout(10, 10));
+        setBorder(new EmptyBorder(12, 12, 12, 12));
+
+        add(buildTopBar(), BorderLayout.NORTH);
+        add(buildMainSplitPane(), BorderLayout.CENTER);
+
+        bindEvents();
+        refreshInitialStatus();
+    }
+
+    private JPanel buildTopBar() {
+        GlassPanel panel = new GlassPanel(new FlowLayout(FlowLayout.LEFT, 8, 8));
+        panel.setBorder(new EmptyBorder(4, 8, 4, 8));
+
+        Font labelFont = FontUtils.getChineseFont(Font.PLAIN, 13);
+        Font fieldFont = FontUtils.getChineseFont(Font.PLAIN, 13);
+
+        minPriceField.setText("50");
+        minPriceField.setFont(fieldFont);
+        minPriceField.setPreferredSize(new Dimension(68, 30));
+
+        maxPriceField.setText("500");
+        maxPriceField.setFont(fieldFont);
+        maxPriceField.setPreferredSize(new Dimension(68, 30));
+
+        keywordField.setText("");
+        keywordField.setFont(fieldFont);
+        keywordField.setPreferredSize(new Dimension(130, 30));
+        keywordField.setToolTipText("可选，留空默认按在售热门度扫描");
+
+        limitCombo.setSelectedItem(12);
+        limitCombo.setFont(fieldFont);
+        limitCombo.setPreferredSize(new Dimension(64, 30));
+        limitCombo.setBackground(BG_DARK_SURFACE);
+        limitCombo.setForeground(TEXT_PRIMARY);
+
+        scanBtn.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+        aiBtn.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+        configBtn.setFont(labelFont);
+
+        panel.add(createLabel("价格(元):", labelFont, TEXT_PRIMARY));
+        panel.add(minPriceField);
+        panel.add(createLabel("-", labelFont, TEXT_MUTED));
+        panel.add(maxPriceField);
+        panel.add(createLabel("关键词:", labelFont, TEXT_PRIMARY));
+        panel.add(keywordField);
+        panel.add(createLabel("条数:", labelFont, TEXT_PRIMARY));
+        panel.add(limitCombo);
+        panel.add(scanBtn);
+        panel.add(aiBtn);
+        panel.add(configBtn);
+
+        return panel;
+    }
+
+    private JSplitPane buildMainSplitPane() {
+        JPanel tableWrapper = buildTableSection();
+        JPanel aiWrapper = buildAiSection();
+
+        JSplitPane splitPane = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableWrapper, aiWrapper);
+        splitPane.setOpaque(false);
+        splitPane.setBorder(null);
+        splitPane.setResizeWeight(0.66);
+        splitPane.setDividerSize(6);
+        splitPane.setContinuousLayout(true);
+        return splitPane;
+    }
+
+    private JPanel buildTableSection() {
+        GlassPanel panel = new GlassPanel(new BorderLayout(0, 6));
+        panel.setBorder(new EmptyBorder(8, 8, 8, 8));
+
+        JLabel title = createLabel(
+                "BUFF 实时底价 -> Steam 实时最低价 7天后卖出利润排行（双击打开 BUFF，右键刷新/跳转）",
+                FontUtils.getChineseFont(Font.BOLD, 13),
+                TEXT_PRIMARY
+        );
+        panel.add(title, BorderLayout.NORTH);
+
+        configureTable();
+
+        JScrollPane scrollPane = new JScrollPane(resultTable);
+        scrollPane.setOpaque(false);
+        scrollPane.getViewport().setOpaque(false);
+        scrollPane.getViewport().setScrollMode(JViewport.SIMPLE_SCROLL_MODE);
+        scrollPane.setBorder(BorderFactory.createLineBorder(COLOR_BORDER, 1));
+        panel.add(scrollPane, BorderLayout.CENTER);
+
+        return panel;
+    }
+
+    private void configureTable() {
+        resultTable.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+        resultTable.setRowHeight(30);
+        resultTable.setOpaque(true);
+        resultTable.setBackground(BG_TABLE_EVEN);
+        resultTable.setForeground(TEXT_PRIMARY);
+        resultTable.setSelectionBackground(BG_TABLE_SELECTED);
+        resultTable.setSelectionForeground(Color.WHITE);
+        resultTable.setGridColor(new Color(44, 52, 66));
+        resultTable.setShowHorizontalLines(true);
+        resultTable.setShowVerticalLines(false);
+        resultTable.setFillsViewportHeight(true);
+        resultTable.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        resultTable.setRowSorter(rowSorter);
+
+        rowSorter.setSortKeys(List.of(new RowSorter.SortKey(7, SortOrder.DESCENDING)));
+
+        JTableHeader header = resultTable.getTableHeader();
+        header.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+        header.setReorderingAllowed(false);
+        header.setPreferredSize(new Dimension(0, 32));
+        header.setDefaultRenderer(new DarkHeaderRenderer());
+
+        int[] widths = {235, 86, 118, 92, 74, 86, 88, 126};
+        for (int i = 0; i < widths.length; i++) {
+            resultTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        }
+
+        SkinCellRenderer renderer = new SkinCellRenderer();
+        for (int i = 0; i < tableModel.getColumnCount(); i++) {
+            resultTable.getColumnModel().getColumn(i).setCellRenderer(renderer);
+        }
+
+        installTablePopupMenu();
+    }
+
+    private void installTablePopupMenu() {
+        JPopupMenu popup = new JPopupMenu();
+        Font menuFont = FontUtils.getChineseFont(Font.PLAIN, 13);
+
+        JMenuItem openBuff = new JMenuItem("打开 BUFF 商品页");
+        JMenuItem openSteam = new JMenuItem("打开 Steam 市场页");
+        JMenuItem refreshSteam = new JMenuItem("重新抓取该项 Steam 实时价");
+        JMenuItem copyHash = new JMenuItem("复制英文名 (Hash Name)");
+
+        for (JMenuItem item : new JMenuItem[]{openBuff, openSteam, refreshSteam, copyHash}) {
+            item.setFont(menuFont);
+            popup.add(item);
+        }
+
+        openBuff.addActionListener(e -> {
+            SkinItem item = getSelectedItem();
+            if (item != null && item.buffId > 0) {
+                openBrowser("https://buff.163.com/goods/" + item.buffId);
+            }
+        });
+
+        openSteam.addActionListener(e -> {
+            SkinItem item = getSelectedItem();
+            if (item != null && !item.marketHashName.isBlank()) {
+                openBrowser("https://steamcommunity.com/market/listings/730/" + encodeUrl(item.marketHashName));
+            }
+        });
+
+        refreshSteam.addActionListener(e -> {
+            SkinItem item = getSelectedItem();
+            if (item != null) {
+                refreshSingleSteamPrice(item);
+            }
+        });
+
+        copyHash.addActionListener(e -> {
+            SkinItem item = getSelectedItem();
+            if (item != null && !item.marketHashName.isBlank()) {
+                Toolkit.getDefaultToolkit().getSystemClipboard()
+                        .setContents(new StringSelection(item.marketHashName), null);
+                setStatus("已复制英文名：" + item.marketHashName);
+            }
+        });
+
+        resultTable.addMouseListener(new MouseAdapter() {
+            @Override
+            public void mousePressed(MouseEvent e) {
+                maybeSelectRow(e);
+                if (e.isPopupTrigger()) {
+                    popup.show(resultTable, e.getX(), e.getY());
+                }
+            }
+
+            @Override
+            public void mouseReleased(MouseEvent e) {
+                maybeSelectRow(e);
+                if (e.isPopupTrigger()) {
+                    popup.show(resultTable, e.getX(), e.getY());
+                }
+            }
+
+            @Override
+            public void mouseClicked(MouseEvent e) {
+                if (e.getClickCount() == 2 && SwingUtilities.isLeftMouseButton(e)) {
+                    SkinItem item = getSelectedItem();
+                    if (item != null && item.buffId > 0) {
+                        openBrowser("https://buff.163.com/goods/" + item.buffId);
+                    }
+                }
+            }
+
+            private void maybeSelectRow(MouseEvent e) {
+                int row = resultTable.rowAtPoint(e.getPoint());
+                if (row >= 0 && row < resultTable.getRowCount()) {
+                    resultTable.setRowSelectionInterval(row, row);
+                }
+            }
+        });
+    }
+
+    private JPanel buildAiSection() {
+        GlassPanel panel = new GlassPanel(new BorderLayout(0, 6));
+        panel.setBorder(new EmptyBorder(8, 8, 8, 8));
+
+        JPanel header = new JPanel(new BorderLayout(8, 0));
+        header.setOpaque(false);
+
+        JLabel title = createLabel(
+                "AI 7天冷却期利润最大化建议",
+                FontUtils.getChineseFont(Font.BOLD, 13),
+                TEXT_PRIMARY
+        );
+        statusLabel.setFont(FontUtils.getChineseFont(Font.PLAIN, 12));
+        statusLabel.setForeground(TEXT_MUTED);
+        statusLabel.setHorizontalAlignment(SwingConstants.RIGHT);
+
+        header.add(title, BorderLayout.WEST);
+        header.add(statusLabel, BorderLayout.CENTER);
+        panel.add(header, BorderLayout.NORTH);
+
+        aiOutputArea.setFont(FontUtils.getChineseFont(Font.PLAIN, 13));
+        aiOutputArea.setEditable(false);
+        aiOutputArea.setLineWrap(true);
+        aiOutputArea.setWrapStyleWord(true);
+        aiOutputArea.setOpaque(true);
+        aiOutputArea.setBackground(BG_DARK_SURFACE);
+        aiOutputArea.setForeground(TEXT_PRIMARY);
+        aiOutputArea.setBorder(new EmptyBorder(8, 10, 8, 10));
+        aiOutputArea.setText(
+                "使用说明：\n"
+                        + "1. 「Steam最低价」严格只显示 Steam 官方接口实时抓回的真实在售最低价，不再用 BUFF 缓存参考价冒充。\n"
+                        + "2. Steam 连接留空时会自动读取当前 Windows 系统代理；也可在「连接配置」中手动填写代理并点击「测试 Steam 连接」。\n"
+                        + "3. 抓取完成后点击「AI 选品分析」，由宿主全局 AI 结合真实价差与 24h 销量剔除虚高陷阱，筛选 7 天后最稳妥的高利润标的。"
+        );
+
+        JScrollPane scrollPane = new JScrollPane(aiOutputArea);
+        scrollPane.setOpaque(false);
+        scrollPane.getViewport().setOpaque(false);
+        scrollPane.getViewport().setScrollMode(JViewport.SIMPLE_SCROLL_MODE);
+        scrollPane.setBorder(BorderFactory.createLineBorder(COLOR_BORDER, 1));
+        panel.add(scrollPane, BorderLayout.CENTER);
+
+        return panel;
+    }
+
+    private void bindEvents() {
+        scanBtn.addActionListener(e -> {
+            if (scanning.get()) {
+                stopScan();
+            } else {
+                startScan();
+            }
+        });
+
+        aiBtn.addActionListener(e -> runAiAnalysis());
+        configBtn.addActionListener(e -> openConfigDialog());
+    }
+
+    private void refreshInitialStatus() {
+        Thread.ofVirtual().start(() -> {
+            ProxyResolution proxy = resolveSteamProxy(steamProxy);
+            String aiInfo = GlobalAiService.isConfigured()
+                    ? "全局 AI：" + GlobalAiService.getActiveModelDisplayName()
+                    : "全局 AI 未配置";
+            SwingUtilities.invokeLater(() -> {
+                if (!closed.get()) {
+                    setStatus("就绪 | Steam：" + proxy.describe() + " | " + aiInfo);
+                }
+            });
+        });
+    }
+
+    private void openConfigDialog() {
+        Window owner = SwingUtilities.getWindowAncestor(this);
+        JDialog dialog = new JDialog(owner, "连接配置", Dialog.ModalityType.APPLICATION_MODAL);
+        dialog.setSize(520, 310);
+        dialog.setLocationRelativeTo(this);
+
+        JPanel root = new JPanel(new BorderLayout(10, 10));
+        root.setBackground(BG_DARK_SURFACE);
+        root.setBorder(new EmptyBorder(14, 16, 14, 16));
+
+        JPanel form = new JPanel(new GridBagLayout());
+        form.setOpaque(false);
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(5, 4, 5, 4);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+
+        Font font = FontUtils.getChineseFont(Font.PLAIN, 13);
+        Font hintFont = FontUtils.getChineseFont(Font.PLAIN, 12);
+
+        JTextField cookieInput = new JTextField(buffCookie);
+        styleInput(cookieInput, font);
+
+        JTextField proxyInput = new JTextField(steamProxy);
+        styleInput(proxyInput, font);
+
+        JLabel testResultLabel = createLabel("留空时自动检测 Windows 系统代理（BUFF 始终强制直连）", hintFont, TEXT_MUTED);
+
+        gbc.gridx = 0;
+        gbc.gridy = 0;
+        gbc.weightx = 0;
+        form.add(createLabel("BUFF Cookie:", font, TEXT_PRIMARY), gbc);
+
+        gbc.gridx = 1;
+        gbc.weightx = 1;
+        form.add(cookieInput, gbc);
+
+        gbc.gridx = 1;
+        gbc.gridy = 1;
+        form.add(createLabel("可填完整 Cookie 或 session=xxx（来自 buff.163.com）", hintFont, TEXT_MUTED), gbc);
+
+        gbc.gridx = 0;
+        gbc.gridy = 2;
+        gbc.weightx = 0;
+        form.add(createLabel("Steam 代理:", font, TEXT_PRIMARY), gbc);
+
+        gbc.gridx = 1;
+        gbc.weightx = 1;
+        form.add(proxyInput, gbc);
+
+        gbc.gridx = 1;
+        gbc.gridy = 3;
+        form.add(createLabel("格式如 127.0.0.1:7890 或 127.0.0.1:7897；留空自动读取系统代理", hintFont, TEXT_MUTED), gbc);
+
+        gbc.gridx = 1;
+        gbc.gridy = 4;
+        form.add(testResultLabel, gbc);
+
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        btnRow.setOpaque(false);
+        ActionButton testBtn = new ActionButton("测试 Steam 连接");
+        ActionButton saveBtn = new ActionButton("保存配置");
+        ActionButton cancelBtn = new ActionButton("取消");
+        testBtn.setFont(font);
+        saveBtn.setFont(font);
+        cancelBtn.setFont(font);
+
+        testBtn.addActionListener(ev -> {
+            String candidateProxy = proxyInput.getText().trim();
+            testBtn.setEnabled(false);
+            testResultLabel.setForeground(COLOR_INFO);
+            testResultLabel.setText("正在连接 Steam 实时接口测试...");
+            Thread.ofVirtual().start(() -> {
+                ProxyResolution pr = resolveSteamProxy(candidateProxy);
+                try (HttpClient testClient = buildSteamHttpClient(pr.address)) {
+                    SteamFetchResult res = fetchSteamOverview(testClient, "AK-47 | Redline (Field-Tested)");
+                    SwingUtilities.invokeLater(() -> {
+                        testBtn.setEnabled(true);
+                        if (res.success) {
+                            testResultLabel.setForeground(COLOR_PROFIT);
+                            testResultLabel.setText("连接成功（" + pr.describe() + "）：红线实时最低价 " + formatYuan(res.lowestPrice) + " 元");
+                        } else {
+                            testResultLabel.setForeground(COLOR_LOSS);
+                            testResultLabel.setText("连接失败（" + pr.describe() + "）：" + res.errorReason);
+                        }
+                    });
+                } catch (Exception ex) {
+                    SwingUtilities.invokeLater(() -> {
+                        testBtn.setEnabled(true);
+                        testResultLabel.setForeground(COLOR_LOSS);
+                        testResultLabel.setText("连接异常（" + pr.describe() + "）：" + simplifyError(ex));
+                    });
+                }
+            });
+        });
+
+        saveBtn.addActionListener(ev -> {
+            buffCookie = cookieInput.getText().trim();
+            steamProxy = proxyInput.getText().trim();
+            dialog.dispose();
+            refreshInitialStatus();
+        });
+        cancelBtn.addActionListener(ev -> dialog.dispose());
+
+        btnRow.add(testBtn);
+        btnRow.add(cancelBtn);
+        btnRow.add(saveBtn);
+
+        root.add(form, BorderLayout.CENTER);
+        root.add(btnRow, BorderLayout.SOUTH);
+        dialog.setContentPane(root);
+        dialog.setVisible(true);
+    }
+
+    private static void styleInput(JTextField field, Font font) {
+        field.setFont(font);
+        field.setBackground(BG_TABLE_ODD);
+        field.setForeground(TEXT_PRIMARY);
+        field.setCaretColor(TEXT_PRIMARY);
+        field.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(COLOR_BORDER),
+                new EmptyBorder(5, 8, 5, 8)
+        ));
+    }
+
+    private void startScan() {
+        double minPrice;
+        double maxPrice;
+        try {
+            String minStr = minPriceField.getText().trim();
+            String maxStr = maxPriceField.getText().trim();
+            minPrice = minStr.isEmpty() ? 0 : Double.parseDouble(minStr);
+            maxPrice = maxStr.isEmpty() ? 99999 : Double.parseDouble(maxStr);
+            if (minPrice < 0 || maxPrice <= 0 || minPrice > maxPrice) {
+                throw new IllegalArgumentException("区间无效");
+            }
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "请输入正确的价格区间（例如 50 到 500）。", "参数提示", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        String keyword = keywordField.getText().trim();
+        Integer selectedLimit = (Integer) limitCombo.getSelectedItem();
+        int limit = selectedLimit == null ? 12 : selectedLimit;
+
+        if (!scanning.compareAndSet(false, true)) {
+            return;
+        }
+
+        scanBtn.setText("停止抓取");
+        aiBtn.setEnabled(false);
+        tableModel.clear();
+        setStatus("正在从 BUFF 抓取实时在售底价...");
+
+        scanThread = Thread.ofVirtual().start(() -> {
+            ProxyResolution steamProxyRes = resolveSteamProxy(steamProxy);
+            try (HttpClient buffClient = buildDirectHttpClient();
+                 HttpClient steamClient = buildSteamHttpClient(steamProxyRes.address)) {
+
+                List<SkinItem> buffItems = fetchBuffCandidates(buffClient, minPrice, maxPrice, keyword, limit);
+                if (!scanning.get() || closed.get()) {
+                    return;
+                }
+
+                if (buffItems.isEmpty()) {
+                    SwingUtilities.invokeLater(() -> setStatus("未查询到符合条件的 BUFF 饰品，请放宽价格区间或关键词。"));
+                    return;
+                }
+
+                // 仅在内部按 BUFF 提供的 Steam 估值初筛出最有潜力的前 limit 条，再逐个抓 Steam 真实实时最低价
+                buffItems.sort(Comparator.comparingDouble(SkinItem::getPreFilterRatio));
+                List<SkinItem> targets = new ArrayList<>(buffItems.subList(0, Math.min(limit, buffItems.size())));
+
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        tableModel.setItems(targets);
+                        setStatus("BUFF 抓取完成（" + targets.size() + " 条），正在通过「" + steamProxyRes.describe() + "」抓取 Steam 实时最低价...");
+                    }
+                });
+
+                int steamSuccess = 0;
+                int steamFail = 0;
+                String lastError = "";
+                boolean rateLimited = false;
+
+                for (int i = 0; i < targets.size(); i++) {
+                    if (!scanning.get() || closed.get()) {
+                        break;
+                    }
+                    SkinItem item = targets.get(i);
+                    int currentIndex = i + 1;
+
+                    SwingUtilities.invokeLater(() -> {
+                        if (!closed.get()) {
+                            item.steamState = SteamState.FETCHING;
+                            tableModel.fireTableDataChanged();
+                            setStatus("正在抓取 Steam 实时最低价 (" + currentIndex + "/" + targets.size() + ")：" + item.name);
+                        }
+                    });
+
+                    SteamFetchResult res = fetchSteamOverviewWithRetry(steamClient, item.marketHashName);
+                    if (res.rateLimited) {
+                        rateLimited = true;
+                        lastError = res.errorReason;
+                        SwingUtilities.invokeLater(() -> {
+                            if (!closed.get()) {
+                                item.steamState = SteamState.FAILED;
+                                item.steamError = "限流429";
+                                for (int k = currentIndex; k < targets.size(); k++) {
+                                    targets.get(k).steamState = SteamState.FAILED;
+                                    targets.get(k).steamError = "已跳过(429)";
+                                }
+                                tableModel.fireTableDataChanged();
+                            }
+                        });
+                        break;
+                    }
+
+                    if (res.success) {
+                        steamSuccess++;
+                        SwingUtilities.invokeLater(() -> {
+                            if (!closed.get()) {
+                                item.steamLowestPrice = res.lowestPrice;
+                                item.steamMedianPrice = res.medianPrice;
+                                item.steamVolume = res.volume;
+                                item.steamState = SteamState.VERIFIED;
+                                item.steamError = "";
+                                tableModel.fireTableDataChanged();
+                            }
+                        });
+                    } else {
+                        steamFail++;
+                        lastError = res.errorReason;
+                        String shortErr = res.shortError;
+                        SwingUtilities.invokeLater(() -> {
+                            if (!closed.get()) {
+                                item.steamState = SteamState.FAILED;
+                                item.steamError = shortErr;
+                                tableModel.fireTableDataChanged();
+                            }
+                        });
+                    }
+
+                    // 2.2 秒间隔降低 Steam 429 频率限制风险
+                    if (i < targets.size() - 1 && scanning.get() && !closed.get()) {
+                        Thread.sleep(2200);
+                    }
+                }
+
+                int finalSuccess = steamSuccess;
+                int finalFail = steamFail;
+                boolean finalRateLimited = rateLimited;
+                String finalLastError = lastError;
+
+                SwingUtilities.invokeLater(() -> {
+                    if (closed.get()) {
+                        return;
+                    }
+                    if (!scanning.get()) {
+                        setStatus("已手动停止抓取（Steam 实时价成功 " + finalSuccess + " 条）");
+                    } else if (finalRateLimited) {
+                        setStatus("Steam 触发 429 限流：已抓取 " + finalSuccess + " 条，请稍等几分钟或更换代理节点");
+                    } else if (finalSuccess == 0 && finalFail > 0) {
+                        setStatus("Steam 实时价全部抓取失败（" + steamProxyRes.describe() + " | " + finalLastError + "），请点「连接配置」测试代理");
+                    } else if (finalFail > 0) {
+                        setStatus("抓取完成：Steam 实时价成功 " + finalSuccess + " 条，失败 " + finalFail + " 条（" + finalLastError + "）");
+                    } else {
+                        setStatus("抓取完成：全部 " + finalSuccess + " 条均为 Steam 官方实时最低价，可点击「AI 选品分析」");
+                    }
+                });
+            } catch (BuffAuthException authEx) {
+                SwingUtilities.invokeLater(() -> {
+                    if (closed.get()) {
+                        return;
+                    }
+                    setStatus("BUFF 需要登录 Cookie：" + authEx.getMessage());
+                    int opt = JOptionPane.showConfirmDialog(
+                            BuffSteamArbitragePanel.this,
+                            "BUFF 接口返回需要登录态（" + authEx.getMessage() + "）。\n"
+                                    + "请粘贴浏览器登录 buff.163.com 后的 Cookie。\n是否立即打开「连接配置」？",
+                            "需要 BUFF Cookie",
+                            JOptionPane.YES_NO_OPTION,
+                            JOptionPane.INFORMATION_MESSAGE
+                    );
+                    if (opt == JOptionPane.YES_OPTION) {
+                        openConfigDialog();
+                    }
+                });
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        setStatus("抓取失败：" + simplifyError(ex));
+                    }
+                });
+            } finally {
+                scanning.set(false);
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        scanBtn.setText("开始抓取");
+                        aiBtn.setEnabled(!aiRunning.get());
+                    }
+                });
+            }
+        });
+    }
+
+    private void stopScan() {
+        scanning.set(false);
+        Thread t = scanThread;
+        if (t != null) {
+            t.interrupt();
+        }
+        setStatus("正在停止抓取...");
+    }
+
+    private void refreshSingleSteamPrice(SkinItem item) {
+        if (scanning.get()) {
+            setStatus("正在批量抓取中，请稍候再单独刷新。");
+            return;
+        }
+        item.steamState = SteamState.FETCHING;
+        tableModel.fireTableDataChanged();
+        setStatus("正在抓取 Steam 实时最低价：" + item.name);
+
+        Thread.ofVirtual().start(() -> {
+            ProxyResolution pr = resolveSteamProxy(steamProxy);
+            try (HttpClient steamClient = buildSteamHttpClient(pr.address)) {
+                SteamFetchResult res = fetchSteamOverview(steamClient, item.marketHashName);
+                SwingUtilities.invokeLater(() -> {
+                    if (closed.get()) {
+                        return;
+                    }
+                    if (res.success) {
+                        item.steamLowestPrice = res.lowestPrice;
+                        item.steamMedianPrice = res.medianPrice;
+                        item.steamVolume = res.volume;
+                        item.steamState = SteamState.VERIFIED;
+                        item.steamError = "";
+                        tableModel.fireTableDataChanged();
+                        setStatus("实时价更新成功：" + item.name + " | Steam 最低价 " + formatYuan(res.lowestPrice));
+                    } else {
+                        item.steamState = SteamState.FAILED;
+                        item.steamError = res.shortError;
+                        tableModel.fireTableDataChanged();
+                        setStatus("刷新失败（" + pr.describe() + "）：" + res.errorReason);
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        item.steamState = SteamState.FAILED;
+                        item.steamError = "连接异常";
+                        tableModel.fireTableDataChanged();
+                        setStatus("刷新失败：" + simplifyError(ex));
+                    }
+                });
+            }
+        });
+    }
+
+    private void runAiAnalysis() {
+        List<SkinItem> verifiedItems = tableModel.getSnapshot().stream()
+                .filter(SkinItem::isSteamVerified)
+                .sorted(Comparator.comparingDouble(SkinItem::getRoiPercent).reversed())
+                .toList();
+
+        if (verifiedItems.isEmpty()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "当前还没有成功抓取到 Steam 实时最低价的数据。\n请先确保 Steam 连接正常（可在「连接配置」中测试）并完成抓取。",
+                    "无有效实时数据",
+                    JOptionPane.WARNING_MESSAGE
+            );
+            return;
+        }
+
+        if (!GlobalAiService.isConfigured()) {
+            JOptionPane.showMessageDialog(
+                    this,
+                    "未检测到可用的全局 AI 配置。\n请前往「系统设置 -> 外观与常规设置」选择模型并填写 API Key 后重试。",
+                    "全局 AI 未配置",
+                    JOptionPane.WARNING_MESSAGE
+            );
+            return;
+        }
+
+        if (!aiRunning.compareAndSet(false, true)) {
+            return;
+        }
+
+        aiBtn.setEnabled(false);
+        scanBtn.setEnabled(false);
+        String modelName = GlobalAiService.getActiveModelDisplayName();
+        setStatus("正在调用全局 AI（" + (modelName == null ? "默认模型" : modelName) + "）分析 7 天卖出最优方案...");
+        aiOutputArea.setText("正在基于已核对的 Steam 实时最低价、中位价与 24h 销量生成选品方案，请稍候...");
+
+        List<SkinItem> topItems = verifiedItems.subList(0, Math.min(15, verifiedItems.size()));
+        JSONArray payload = new JSONArray();
+        for (SkinItem item : topItems) {
+            JSONObject obj = new JSONObject();
+            obj.put("name", item.name);
+            obj.put("market_hash_name", item.marketHashName);
+            obj.put("buff_price_cny", round2(item.buffPrice));
+            obj.put("buff_sell_num", item.buffSellNum);
+            obj.put("steam_lowest_cny", round2(item.steamLowestPrice));
+            obj.put("steam_median_cny", round2(item.steamMedianPrice));
+            obj.put("steam_volume_24h", item.steamVolume);
+            obj.put("steam_net_proceeds_cny", round2(item.getSteamNetProceeds()));
+            obj.put("net_profit_cny", round2(item.getNetProfit()));
+            obj.put("roi_percent", round2(item.getRoiPercent()));
+            obj.put("hang_ratio", round3(item.getHangRatio()));
+            payload.put(obj);
+        }
+
+        String systemPrompt =
+                "你是精通 CS2 饰品市场与套利风控的量化交易顾问，专门评估「从网易 BUFF 买入 -> 经历 7 天交易冷却期 -> 在 Steam 社区市场卖出」的利润最大化策略。\n"
+                        + "输出严格要求：\n"
+                        + "1. 必须使用纯中文文本输出，严禁使用任何 Markdown 符号（如 #、**、```）和任何 Emoji 表情符号。\n"
+                        + "2. 结构紧凑清晰，直接给结论，不要写寒暄套话。\n"
+                        + "3. 重点甄别真实利润与假利润陷阱：如果 Steam 实时最低价明显高于中位价，或 24h 销量低于 20 件，必须明确提示出货风险。\n"
+                        + "4. 按三段输出：\n"
+                        + "   一、最优推荐（选出前 3 个综合利润率与 7 天出货确定性最高的饰品，列出 BUFF 买价、Steam 实时价、建议第 8 天挂单价、预计实收与净利、推荐理由）；\n"
+                        + "   二、避坑提醒（点名数据中看似高利润但存在虚高价或低流通风险的饰品）；\n"
+                        + "   三、7天卖出执行建议（给出分批购入、第 8 天定价策略与止损要点）。";
+
+        String userPrompt = "以下是已实测核对的 BUFF 与 Steam 真实实时价格数据（币种均为人民币，Steam 实收已扣除 5% Steam 费 + 10% CS2 游戏费，hang_ratio = BUFF买价 / Steam实收，越低越赚）：\n"
+                + payload.toString();
+
+        aiThread = Thread.ofVirtual().start(() -> {
+            try {
+                String reply = GlobalAiService.chat(systemPrompt, userPrompt, false, 120000);
+                String cleaned = sanitizePlainText(reply);
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        aiOutputArea.setText(cleaned);
+                        aiOutputArea.setCaretPosition(0);
+                        setStatus("AI 分析完成（基于 " + topItems.size() + " 条 Steam 实时数据）");
+                    }
+                });
+            } catch (Exception ex) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        aiOutputArea.setText("AI 分析失败：" + simplifyError(ex));
+                        setStatus("AI 分析失败");
+                    }
+                });
+            } finally {
+                aiRunning.set(false);
+                SwingUtilities.invokeLater(() -> {
+                    if (!closed.get()) {
+                        aiBtn.setEnabled(true);
+                        scanBtn.setEnabled(true);
+                    }
+                });
+            }
+        });
+    }
+
+    private List<SkinItem> fetchBuffCandidates(
+            HttpClient client,
+            double minPrice,
+            double maxPrice,
+            String keyword,
+            int targetLimit
+    ) throws Exception {
+        int pagesToFetch = (keyword.isBlank() || targetLimit > 12) ? 2 : 1;
+        List<SkinItem> result = new ArrayList<>();
+
+        for (int page = 1; page <= pagesToFetch; page++) {
+            if (!scanning.get() || closed.get()) {
+                break;
+            }
+            StringBuilder url = new StringBuilder(
+                    "https://buff.163.com/api/market/goods?game=csgo&page_num=" + page
+                            + "&page_size=20&sort_by=sell_num.desc"
+                            + "&min_price=" + formatParamPrice(minPrice)
+                            + "&max_price=" + formatParamPrice(maxPrice)
+            );
+            if (!keyword.isBlank()) {
+                url.append("&search=").append(encodeUrl(keyword));
+            }
+
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(URI.create(url.toString()))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9")
+                    .header("Referer", "https://buff.163.com/market/csgo")
+                    .GET();
+
+            String cookie = buffCookie;
+            if (cookie != null && !cookie.isBlank()) {
+                reqBuilder.header("Cookie", cookie);
+            }
+
+            HttpResponse<String> response = client.send(reqBuilder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int status = response.statusCode();
+            if (status == 401 || status == 403) {
+                throw new BuffAuthException("HTTP " + status + " 访问受限");
+            }
+            if (status == 429) {
+                throw new RuntimeException("BUFF 请求过于频繁 (HTTP 429)，请稍后再试");
+            }
+            if (status != 200) {
+                throw new RuntimeException("BUFF 接口异常 (HTTP " + status + ")");
+            }
+
+            JSONObject root = new JSONObject(response.body());
+            String code = root.optString("code", "");
+            if (!"OK".equalsIgnoreCase(code)) {
+                String error = root.optString("error", code);
+                if ("Login Required".equalsIgnoreCase(code) || "Action Forbidden".equalsIgnoreCase(code)
+                        || error.contains("登录") || error.toLowerCase(Locale.ROOT).contains("login")) {
+                    throw new BuffAuthException(error.isBlank() ? code : error);
+                }
+                throw new RuntimeException("BUFF 返回错误：" + (error.isBlank() ? code : error));
+            }
+
+            JSONObject data = root.optJSONObject("data");
+            if (data == null) {
+                break;
+            }
+            JSONArray items = data.optJSONArray("items");
+            if (items == null || items.isEmpty()) {
+                break;
+            }
+
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject obj = items.optJSONObject(i);
+                if (obj == null) {
+                    continue;
+                }
+                double sellMin = parsePlainDouble(obj.optString("sell_min_price", ""));
+                String hashName = obj.optString("market_hash_name", "").trim();
+                if (sellMin <= 0 || hashName.isEmpty()) {
+                    continue;
+                }
+                SkinItem skin = new SkinItem();
+                skin.buffId = obj.optLong("id", 0L);
+                skin.name = obj.optString("name", hashName);
+                skin.marketHashName = hashName;
+                skin.buffPrice = sellMin;
+                skin.buffSellNum = obj.optInt("sell_num", 0);
+
+                JSONObject goodsInfo = obj.optJSONObject("goods_info");
+                if (goodsInfo != null) {
+                    skin.buffSteamHintPrice = parsePlainDouble(goodsInfo.optString("steam_price_cny", ""));
+                }
+                result.add(skin);
+            }
+
+            int totalPage = data.optInt("total_page", 1);
+            if (page >= totalPage) {
+                break;
+            }
+            if (page < pagesToFetch) {
+                Thread.sleep(600);
+            }
+        }
+        return result;
+    }
+
+    private SteamFetchResult fetchSteamOverviewWithRetry(HttpClient client, String marketHashName) throws InterruptedException {
+        SteamFetchResult first = fetchSteamOverview(client, marketHashName);
+        if (first.rateLimited && scanning.get() && !closed.get()) {
+            // 遇到 429 退避等待 4.5 秒后再重试一次
+            Thread.sleep(4500);
+            if (!scanning.get() || closed.get()) {
+                return first;
+            }
+            return fetchSteamOverview(client, marketHashName);
+        }
+        return first;
+    }
+
+    private SteamFetchResult fetchSteamOverview(HttpClient client, String marketHashName) {
+        String encodedHash = encodeUrl(marketHashName);
+        String url = "https://steamcommunity.com/market/priceoverview/?appid=730&currency=23&market_hash_name=" + encodedHash;
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(14))
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "application/json, text/plain, */*")
+                    .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                    .header("Referer", "https://steamcommunity.com/market/listings/730/" + encodedHash)
+                    .GET()
+                    .build();
+
+            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            int status = response.statusCode();
+            if (status == 429) {
+                return SteamFetchResult.rateLimitedResult("Steam 返回 HTTP 429（请求过于频繁）");
+            }
+            if (status != 200) {
+                return SteamFetchResult.failedResult("HTTP " + status, "Steam 返回 HTTP " + status);
+            }
+
+            String body = response.body();
+            if (body == null || body.isBlank() || "null".equalsIgnoreCase(body.trim())) {
+                return SteamFetchResult.failedResult("空响应", "Steam 返回空响应（可能临时限流）");
+            }
+
+            JSONObject json = new JSONObject(body);
+            if (!json.optBoolean("success", false)) {
+                return SteamFetchResult.failedResult("无报价", "Steam 接口返回 success=false");
+            }
+
+            double lowest = parseCurrencyPrice(json.optString("lowest_price", ""));
+            double median = parseCurrencyPrice(json.optString("median_price", ""));
+            int volume = parseInteger(json.optString("volume", ""));
+
+            if (lowest <= 0) {
+                return SteamFetchResult.failedResult("无在售", "Steam 当前无实时最低在售价");
+            }
+            return new SteamFetchResult(true, false, lowest, median, volume, "", "");
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return SteamFetchResult.failedResult("已取消", "任务已取消");
+        } catch (Exception ex) {
+            String msg = simplifyError(ex);
+            String lower = msg.toLowerCase(Locale.ROOT);
+            String shortErr = (lower.contains("timed out") || lower.contains("timeout")
+                    || lower.contains("reset") || lower.contains("connect") || lower.contains("refused"))
+                    ? "需代理/超时"
+                    : "连接失败";
+            return SteamFetchResult.failedResult(shortErr, msg);
+        }
+    }
+
+    private static HttpClient buildDirectHttpClient() {
+        return HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .proxy(ProxySelector.of(null))
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+    }
+
+    private static HttpClient buildSteamHttpClient(InetSocketAddress proxyAddr) {
+        HttpClient.Builder builder = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(12))
+                .followRedirects(HttpClient.Redirect.NORMAL);
+
+        if (proxyAddr != null) {
+            builder.proxy(ProxySelector.of(proxyAddr));
+        } else {
+            builder.proxy(ProxySelector.of(null));
+        }
+        return builder.build();
+    }
+
+    private static ProxyResolution resolveSteamProxy(String manualProxyText) {
+        if (manualProxyText != null && !manualProxyText.isBlank()) {
+            InetSocketAddress manual = parseProxyAddress(manualProxyText);
+            if (manual != null) {
+                return new ProxyResolution(manual, "手动代理 " + manual.getHostString() + ":" + manual.getPort());
+            }
+        }
+        InetSocketAddress sys = detectWindowsSystemProxy();
+        if (sys != null) {
+            return new ProxyResolution(sys, "系统代理 " + sys.getHostString() + ":" + sys.getPort());
+        }
+        return new ProxyResolution(null, "直连");
+    }
+
+    // 读取 Windows 注册表当前生效的系统 HTTP 代理，解决 Java HttpClient 默认忽略系统代理的问题
+    private static InetSocketAddress detectWindowsSystemProxy() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (!os.contains("win")) {
+            return null;
+        }
+        Process process = null;
+        try {
+            process = new ProcessBuilder(
+                    "reg", "query",
+                    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+            ).redirectErrorStream(true).start();
+
+            boolean enabled = false;
+            String proxyServer = null;
+
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("ProxyEnable") && trimmed.endsWith("0x1")) {
+                        enabled = true;
+                    } else if (trimmed.startsWith("ProxyServer")) {
+                        int idx = trimmed.indexOf("REG_SZ");
+                        if (idx >= 0) {
+                            proxyServer = trimmed.substring(idx + "REG_SZ".length()).trim();
+                        }
+                    }
+                }
+            }
+            process.waitFor(2, TimeUnit.SECONDS);
+
+            if (!enabled || proxyServer == null || proxyServer.isBlank()) {
+                return null;
+            }
+            return parseWindowsProxyServer(proxyServer);
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (process != null && process.isAlive()) {
+                process.destroyForcibly();
+            }
+        }
+    }
+
+    private static InetSocketAddress parseWindowsProxyServer(String raw) {
+        if (!raw.contains("=")) {
+            return parseProxyAddress(raw);
+        }
+        String httpsCandidate = null;
+        String httpCandidate = null;
+        String fallback = null;
+        for (String part : raw.split(";")) {
+            String p = part.trim();
+            int eq = p.indexOf('=');
+            if (eq <= 0 || eq >= p.length() - 1) {
+                continue;
+            }
+            String scheme = p.substring(0, eq).trim().toLowerCase(Locale.ROOT);
+            String val = p.substring(eq + 1).trim();
+            if ("https".equals(scheme)) {
+                httpsCandidate = val;
+            } else if ("http".equals(scheme)) {
+                httpCandidate = val;
+            } else if (fallback == null && !scheme.startsWith("socks")) {
+                fallback = val;
+            }
+        }
+        if (httpsCandidate != null) {
+            return parseProxyAddress(httpsCandidate);
+        }
+        if (httpCandidate != null) {
+            return parseProxyAddress(httpCandidate);
+        }
+        return fallback != null ? parseProxyAddress(fallback) : null;
+    }
+
+    private static InetSocketAddress parseProxyAddress(String proxyText) {
+        String clean = proxyText.trim()
+                .replace("http://", "")
+                .replace("https://", "");
+        int slash = clean.indexOf('/');
+        if (slash > 0) {
+            clean = clean.substring(0, slash);
+        }
+        int idx = clean.lastIndexOf(':');
+        if (idx <= 0 || idx >= clean.length() - 1) {
+            return null;
+        }
+        try {
+            String host = clean.substring(0, idx).trim();
+            int port = Integer.parseInt(clean.substring(idx + 1).trim());
+            if (!host.isEmpty() && port > 0 && port <= 65535) {
+                return new InetSocketAddress(host, port);
+            }
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    // 按 Steam CS2 官方规则逐分计算卖家净到手价：5% Steam 交易费 + 10% CS2 游戏费（各项最低 0.01 元）
+    private static double calcSteamNetProceeds(double steamListPrice) {
+        if (steamListPrice <= 0.02) {
+            return 0.0;
+        }
+        int buyerCents = (int) Math.round(steamListPrice * 100.0);
+        int net = Math.max(1, (int) Math.floor(buyerCents / 1.15));
+        while (calcSteamBuyerCents(net + 1) <= buyerCents) {
+            net++;
+        }
+        while (net > 0 && calcSteamBuyerCents(net) > buyerCents) {
+            net--;
+        }
+        return net / 100.0;
+    }
+
+    private static int calcSteamBuyerCents(int netCents) {
+        int steamFee = Math.max(1, (int) Math.floor(netCents * 0.05));
+        int gameFee = Math.max(1, (int) Math.floor(netCents * 0.10));
+        return netCents + steamFee + gameFee;
+    }
+
+    private SkinItem getSelectedItem() {
+        int viewRow = resultTable.getSelectedRow();
+        if (viewRow < 0) {
+            return null;
+        }
+        int modelRow = resultTable.convertRowIndexToModel(viewRow);
+        return tableModel.getItemAt(modelRow);
+    }
+
+    private void openBrowser(String url) {
+        try {
+            if (Desktop.isDesktopSupported()) {
+                Desktop.getDesktop().browse(URI.create(url));
+            }
+        } catch (Exception ex) {
+            setStatus("无法打开浏览器：" + simplifyError(ex));
+        }
+    }
+
+    private void setStatus(String text) {
+        statusLabel.setText(text);
+    }
+
+    private static JLabel createLabel(String text, Font font, Color color) {
+        JLabel label = new JLabel(text);
+        label.setFont(font);
+        label.setForeground(color);
+        return label;
+    }
+
+    private static String encodeUrl(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String formatParamPrice(double price) {
+        if (Math.abs(price - Math.rint(price)) < 0.0001) {
+            return String.valueOf((long) Math.rint(price));
+        }
+        return String.format(Locale.US, "%.2f", price);
+    }
+
+    private static double parsePlainDouble(String text) {
+        if (text == null || text.isBlank()) {
+            return 0.0;
+        }
+        try {
+            return Double.parseDouble(text.trim());
+        } catch (NumberFormatException ex) {
+            return 0.0;
+        }
+    }
+
+    private static double parseCurrencyPrice(String text) {
+        if (text == null || text.isBlank()) {
+            return 0.0;
+        }
+        String cleaned = text.replace(",", "").replaceAll("[^0-9.]", "");
+        if (cleaned.isEmpty()) {
+            return 0.0;
+        }
+        try {
+            return Double.parseDouble(cleaned);
+        } catch (NumberFormatException ex) {
+            return 0.0;
+        }
+    }
+
+    private static int parseInteger(String text) {
+        if (text == null || text.isBlank()) {
+            return -1;
+        }
+        String cleaned = text.replaceAll("[^0-9]", "");
+        if (cleaned.isEmpty()) {
+            return -1;
+        }
+        try {
+            return Integer.parseInt(cleaned);
+        } catch (NumberFormatException ex) {
+            return -1;
+        }
+    }
+
+    private static String formatYuan(double value) {
+        return String.format(Locale.US, "%.2f", value);
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
+    }
+
+    private static double round3(double v) {
+        return Math.round(v * 1000.0) / 1000.0;
+    }
+
+    private static String simplifyError(Exception ex) {
+        String msg = ex.getMessage();
+        return (msg == null || msg.isBlank()) ? ex.getClass().getSimpleName() : msg;
+    }
+
+    private static String sanitizePlainText(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "未获取到有效的 AI 分析结果。";
+        }
+        return raw.replace("**", "")
+                .replace("### ", "")
+                .replace("## ", "")
+                .replace("# ", "")
+                .replace("```", "")
+                .trim();
+    }
+
+    @Override
+    public void close() {
+        closed.set(true);
+        scanning.set(false);
+        aiRunning.set(false);
+        Thread st = scanThread;
+        if (st != null) {
+            st.interrupt();
+        }
+        Thread at = aiThread;
+        if (at != null) {
+            at.interrupt();
+        }
+    }
+
+    private enum SteamState {
+        PENDING, FETCHING, VERIFIED, FAILED
+    }
+
+    private record ProxyResolution(InetSocketAddress address, String description) {
+        String describe() {
+            return description;
+        }
+    }
+
+    private static final class BuffAuthException extends Exception {
+        BuffAuthException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class SteamFetchResult {
+        final boolean success;
+        final boolean rateLimited;
+        final double lowestPrice;
+        final double medianPrice;
+        final int volume;
+        final String shortError;
+        final String errorReason;
+
+        SteamFetchResult(
+                boolean success, boolean rateLimited,
+                double lowestPrice, double medianPrice, int volume,
+                String shortError, String errorReason
+        ) {
+            this.success = success;
+            this.rateLimited = rateLimited;
+            this.lowestPrice = lowestPrice;
+            this.medianPrice = medianPrice;
+            this.volume = volume;
+            this.shortError = shortError;
+            this.errorReason = errorReason;
+        }
+
+        static SteamFetchResult failedResult(String shortError, String reason) {
+            return new SteamFetchResult(false, false, 0, 0, -1, shortError, reason);
+        }
+
+        static SteamFetchResult rateLimitedResult(String reason) {
+            return new SteamFetchResult(false, true, 0, 0, -1, "限流429", reason);
+        }
+    }
+
+    private static final class SkinItem {
+        long buffId;
+        String name = "";
+        String marketHashName = "";
+        double buffPrice;
+        int buffSellNum;
+        double buffSteamHintPrice; // 仅用于抓取前初筛排序，绝不展示为 Steam 实时价
+        double steamLowestPrice;
+        double steamMedianPrice;
+        int steamVolume = -1;
+        SteamState steamState = SteamState.PENDING;
+        String steamError = "";
+
+        boolean isSteamVerified() {
+            return steamState == SteamState.VERIFIED && steamLowestPrice > 0;
+        }
+
+        double getSteamNetProceeds() {
+            return isSteamVerified() ? calcSteamNetProceeds(steamLowestPrice) : 0.0;
+        }
+
+        double getNetProfit() {
+            if (!isSteamVerified()) {
+                return Double.NEGATIVE_INFINITY;
+            }
+            return getSteamNetProceeds() - buffPrice;
+        }
+
+        double getRoiPercent() {
+            if (!isSteamVerified() || buffPrice <= 0) {
+                return Double.NEGATIVE_INFINITY;
+            }
+            return ((getSteamNetProceeds() - buffPrice) / buffPrice) * 100.0;
+        }
+
+        double getHangRatio() {
+            if (!isSteamVerified()) {
+                return 9.99;
+            }
+            double net = getSteamNetProceeds();
+            return net > 0 ? buffPrice / net : 9.99;
+        }
+
+        double getPreFilterRatio() {
+            double ref = buffSteamHintPrice > 0 ? calcSteamNetProceeds(buffSteamHintPrice) : 0;
+            return ref > 0 ? buffPrice / ref : 9.99;
+        }
+
+        boolean isPriceInflated() {
+            return isSteamVerified() && steamMedianPrice > 0 && steamLowestPrice > steamMedianPrice * 1.15;
+        }
+    }
+
+    private static final class SkinTableModel extends AbstractTableModel {
+        private static final String[] COLUMNS = {
+                "饰品名称", "BUFF底价", "Steam实时最低价", "Steam中位价",
+                "24h销量", "Steam实收", "预估净利", "收益率(挂刀率)"
+        };
+
+        private final List<SkinItem> items = new ArrayList<>();
+
+        void setItems(List<SkinItem> list) {
+            items.clear();
+            items.addAll(list);
+            fireTableDataChanged();
+        }
+
+        void clear() {
+            items.clear();
+            fireTableDataChanged();
+        }
+
+        SkinItem getItemAt(int row) {
+            if (row < 0 || row >= items.size()) {
+                return null;
+            }
+            return items.get(row);
+        }
+
+        List<SkinItem> getSnapshot() {
+            return new ArrayList<>(items);
+        }
+
+        @Override
+        public int getRowCount() {
+            return items.size();
+        }
+
+        @Override
+        public int getColumnCount() {
+            return COLUMNS.length;
+        }
+
+        @Override
+        public String getColumnName(int column) {
+            return COLUMNS[column];
+        }
+
+        @Override
+        public Class<?> getColumnClass(int columnIndex) {
+            return switch (columnIndex) {
+                case 0 -> String.class;
+                case 4 -> Integer.class;
+                default -> Double.class;
+            };
+        }
+
+        @Override
+        public Object getValueAt(int rowIndex, int columnIndex) {
+            SkinItem item = items.get(rowIndex);
+            return switch (columnIndex) {
+                case 0 -> item.name;
+                case 1 -> item.buffPrice;
+                case 2 -> item.isSteamVerified() ? item.steamLowestPrice : -1.0;
+                case 3 -> item.steamMedianPrice;
+                case 4 -> item.steamVolume;
+                case 5 -> item.getSteamNetProceeds();
+                case 6 -> item.isSteamVerified() ? item.getNetProfit() : -999999.0;
+                case 7 -> item.isSteamVerified() ? item.getRoiPercent() : -999999.0;
+                default -> "";
+            };
+        }
+    }
+
+    private final class SkinCellRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(
+                JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column
+        ) {
+            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+            setOpaque(true);
+            setFont(FontUtils.getChineseFont(column == 6 || column == 7 ? Font.BOLD : Font.PLAIN, 13));
+            setBorder(new EmptyBorder(0, 8, 0, 8));
+
+            int modelRow = table.convertRowIndexToModel(row);
+            SkinItem item = tableModel.getItemAt(modelRow);
+
+            if (isSelected) {
+                setBackground(BG_TABLE_SELECTED);
+            } else {
+                setBackground(row % 2 == 0 ? BG_TABLE_EVEN : BG_TABLE_ODD);
+            }
+
+            setHorizontalAlignment(column == 0 ? SwingConstants.LEFT : SwingConstants.RIGHT);
+            setForeground(TEXT_PRIMARY);
+
+            if (item == null) {
+                setText("");
+                return this;
+            }
+
+            switch (column) {
+                case 0 -> setText(item.name);
+                case 1 -> setText(formatYuan(item.buffPrice));
+                case 2 -> {
+                    switch (item.steamState) {
+                        case PENDING -> {
+                            setText("待抓取");
+                            if (!isSelected) setForeground(TEXT_MUTED);
+                        }
+                        case FETCHING -> {
+                            setText("抓取中...");
+                            if (!isSelected) setForeground(COLOR_INFO);
+                        }
+                        case FAILED -> {
+                            setText("失败(" + (item.steamError.isBlank() ? "超时" : item.steamError) + ")");
+                            if (!isSelected) setForeground(COLOR_LOSS);
+                        }
+                        case VERIFIED -> {
+                            setText(item.isPriceInflated()
+                                    ? formatYuan(item.steamLowestPrice) + " (偏高)"
+                                    : formatYuan(item.steamLowestPrice));
+                            if (!isSelected && item.isPriceInflated()) {
+                                setForeground(COLOR_WARN);
+                            }
+                        }
+                    }
+                }
+                case 3 -> {
+                    if (item.isSteamVerified() && item.steamMedianPrice > 0) {
+                        setText(formatYuan(item.steamMedianPrice));
+                    } else {
+                        setText("--");
+                        if (!isSelected) setForeground(TEXT_MUTED);
+                    }
+                }
+                case 4 -> {
+                    if (item.isSteamVerified() && item.steamVolume >= 0) {
+                        setText(String.valueOf(item.steamVolume));
+                        if (!isSelected && item.steamVolume < 20) {
+                            setForeground(COLOR_WARN);
+                        }
+                    } else {
+                        setText("--");
+                        if (!isSelected) setForeground(TEXT_MUTED);
+                    }
+                }
+                case 5 -> {
+                    if (item.isSteamVerified()) {
+                        setText(formatYuan(item.getSteamNetProceeds()));
+                    } else {
+                        setText("--");
+                        if (!isSelected) setForeground(TEXT_MUTED);
+                    }
+                }
+                case 6 -> {
+                    if (!item.isSteamVerified()) {
+                        setText("--");
+                        if (!isSelected) setForeground(TEXT_MUTED);
+                    } else {
+                        double profit = item.getNetProfit();
+                        setText((profit >= 0 ? "+" : "") + formatYuan(profit));
+                        if (!isSelected) setForeground(profit >= 0 ? COLOR_PROFIT : COLOR_LOSS);
+                    }
+                }
+                case 7 -> {
+                    if (!item.isSteamVerified()) {
+                        setText("--");
+                        if (!isSelected) setForeground(TEXT_MUTED);
+                    } else {
+                        double roi = item.getRoiPercent();
+                        double ratio = item.getHangRatio();
+                        setText(String.format(Locale.US, "%+.1f%% (%.2f)", roi, ratio));
+                        if (!isSelected) setForeground(roi >= 0 ? COLOR_PROFIT : COLOR_LOSS);
+                    }
+                }
+                default -> setText(value == null ? "" : value.toString());
+            }
+            return this;
+        }
+    }
+
+    private static final class DarkHeaderRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(
+                JTable table, Object value, boolean isSelected, boolean hasFocus, int row, int column
+        ) {
+            super.getTableCellRendererComponent(table, value, isSelected, hasFocus, row, column);
+            setOpaque(true);
+            setBackground(BG_TABLE_HEADER);
+            setForeground(TEXT_PRIMARY);
+            setFont(FontUtils.getChineseFont(Font.BOLD, 13));
+            setHorizontalAlignment(column == 0 ? SwingConstants.LEFT : SwingConstants.RIGHT);
+            setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, COLOR_BORDER),
+                    new EmptyBorder(0, 8, 0, 8)
+            ));
+            return this;
+        }
+    }
+}
