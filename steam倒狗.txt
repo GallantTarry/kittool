@@ -29,8 +29,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -56,10 +58,11 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
     private final GlassTextField minPriceField = new GlassTextField();
     private final GlassTextField maxPriceField = new GlassTextField();
     private final GlassTextField keywordField = new GlassTextField();
-    private final JComboBox<Integer> limitCombo = new JComboBox<>(new Integer[]{8, 12, 15, 20});
+    private final JComboBox<Integer> poolCombo = new JComboBox<>(new Integer[]{40, 60, 100, 160});
+    private final JComboBox<Integer> verifyCombo = new JComboBox<>(new Integer[]{10, 15, 20});
 
     private final ActionButton scanBtn = new ActionButton("开始抓取");
-    private final ActionButton aiBtn = new ActionButton("AI 选品分析");
+    private final ActionButton aiBtn = new ActionButton("AI 选品");
     private final ActionButton configBtn = new ActionButton("连接配置");
 
     private final JLabel statusLabel = new JLabel("就绪：设置价格区间后点击开始抓取");
@@ -79,6 +82,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
     // 连接配置：BUFF 强制直连；Steam 留空时自动读取 Windows 系统代理，也可手动指定如 127.0.0.1:7890
     private volatile String buffCookie = "";
     private volatile String steamProxy = "";
+    private volatile int lastScannedPoolCount = 0;
 
     public BuffSteamArbitragePanel() {
         setOpaque(false);
@@ -93,7 +97,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
     }
 
     private JPanel buildTopBar() {
-        GlassPanel panel = new GlassPanel(new FlowLayout(FlowLayout.LEFT, 8, 8));
+        GlassPanel panel = new GlassPanel(new FlowLayout(FlowLayout.LEFT, 6, 6));
         panel.setBorder(new EmptyBorder(4, 8, 4, 8));
 
         Font labelFont = FontUtils.getChineseFont(Font.PLAIN, 13);
@@ -101,35 +105,45 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
 
         minPriceField.setText("50");
         minPriceField.setFont(fieldFont);
-        minPriceField.setPreferredSize(new Dimension(68, 30));
+        minPriceField.setPreferredSize(new Dimension(58, 30));
 
         maxPriceField.setText("500");
         maxPriceField.setFont(fieldFont);
-        maxPriceField.setPreferredSize(new Dimension(68, 30));
+        maxPriceField.setPreferredSize(new Dimension(58, 30));
 
         keywordField.setText("");
         keywordField.setFont(fieldFont);
-        keywordField.setPreferredSize(new Dimension(130, 30));
-        keywordField.setToolTipText("可选，留空默认按在售热门度扫描");
+        keywordField.setPreferredSize(new Dimension(105, 30));
+        keywordField.setToolTipText("可选，留空默认按在售热门度全量初筛");
 
-        limitCombo.setSelectedItem(12);
-        limitCombo.setFont(fieldFont);
-        limitCombo.setPreferredSize(new Dimension(64, 30));
-        limitCombo.setBackground(BG_DARK_SURFACE);
-        limitCombo.setForeground(TEXT_PRIMARY);
+        poolCombo.setSelectedItem(100);
+        poolCombo.setFont(fieldFont);
+        poolCombo.setPreferredSize(new Dimension(64, 30));
+        poolCombo.setBackground(BG_DARK_SURFACE);
+        poolCombo.setForeground(TEXT_PRIMARY);
+        poolCombo.setToolTipText("BUFF 翻页初筛范围（每页 20 条，每页间隔 1 秒）");
+
+        verifyCombo.setSelectedItem(15);
+        verifyCombo.setFont(fieldFont);
+        verifyCombo.setPreferredSize(new Dimension(58, 30));
+        verifyCombo.setBackground(BG_DARK_SURFACE);
+        verifyCombo.setForeground(TEXT_PRIMARY);
+        verifyCombo.setToolTipText("从 BUFF 初筛结果中精选前 N 条核对 Steam 实时最低价");
 
         scanBtn.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
         aiBtn.setFont(FontUtils.getChineseFont(Font.BOLD, 13));
         configBtn.setFont(labelFont);
 
-        panel.add(createLabel("价格(元):", labelFont, TEXT_PRIMARY));
+        panel.add(createLabel("价格:", labelFont, TEXT_PRIMARY));
         panel.add(minPriceField);
         panel.add(createLabel("-", labelFont, TEXT_MUTED));
         panel.add(maxPriceField);
         panel.add(createLabel("关键词:", labelFont, TEXT_PRIMARY));
         panel.add(keywordField);
-        panel.add(createLabel("条数:", labelFont, TEXT_PRIMARY));
-        panel.add(limitCombo);
+        panel.add(createLabel("初筛:", labelFont, TEXT_PRIMARY));
+        panel.add(poolCombo);
+        panel.add(createLabel("核对:", labelFont, TEXT_PRIMARY));
+        panel.add(verifyCombo);
         panel.add(scanBtn);
         panel.add(aiBtn);
         panel.add(configBtn);
@@ -155,7 +169,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         panel.setBorder(new EmptyBorder(8, 8, 8, 8));
 
         JLabel title = createLabel(
-                "BUFF 实时底价 -> Steam 实时最低价 7天后卖出利润排行（双击打开 BUFF，右键刷新/跳转）",
+                "BUFF 多页初筛 -> Steam 实时最低价 7天后卖出利润排行（双击打开 BUFF，右键刷新/跳转）",
                 FontUtils.getChineseFont(Font.BOLD, 13),
                 TEXT_PRIMARY
         );
@@ -319,9 +333,9 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         aiOutputArea.setBorder(new EmptyBorder(8, 10, 8, 10));
         aiOutputArea.setText(
                 "使用说明：\n"
-                        + "1. 「Steam最低价」严格只显示 Steam 官方接口实时抓回的真实在售最低价，不再用 BUFF 缓存参考价冒充。\n"
-                        + "2. Steam 连接留空时会自动读取当前 Windows 系统代理；也可在「连接配置」中手动填写代理并点击「测试 Steam 连接」。\n"
-                        + "3. 抓取完成后点击「AI 选品分析」，由宿主全局 AI 结合真实价差与 24h 销量剔除虚高陷阱，筛选 7 天后最稳妥的高利润标的。"
+                        + "1. 默认从 BUFF 热门在售中翻 5 页初筛 100 件饰品（每页间隔 1 秒），按潜力排名前 15 件再送去核对 Steam 官方实时最低价。\n"
+                        + "2. 「Steam实时最低价」严格只展示 Steam 接口实测返回值；Steam 留空时自动读取 Windows 系统代理，BUFF 强制直连。\n"
+                        + "3. 核对完成后点击「AI 选品」，由宿主全局 AI 结合真实价差与 24h 销量剔除虚高陷阱，输出 7 天后卖出最优方案。"
         );
 
         JScrollPane scrollPane = new JScrollPane(aiOutputArea);
@@ -457,7 +471,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         });
 
         saveBtn.addActionListener(ev -> {
-            buffCookie = cookieInput.getText().trim();
+            buffCookie = sanitizeCookie(cookieInput.getText());
             steamProxy = proxyInput.getText().trim();
             dialog.dispose();
             refreshInitialStatus();
@@ -502,8 +516,10 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         }
 
         String keyword = keywordField.getText().trim();
-        Integer selectedLimit = (Integer) limitCombo.getSelectedItem();
-        int limit = selectedLimit == null ? 12 : selectedLimit;
+        Integer selectedPool = (Integer) poolCombo.getSelectedItem();
+        Integer selectedVerify = (Integer) verifyCombo.getSelectedItem();
+        int scanPoolSize = selectedPool == null ? 100 : selectedPool;
+        int verifyLimit = selectedVerify == null ? 15 : selectedVerify;
 
         if (!scanning.compareAndSet(false, true)) {
             return;
@@ -512,31 +528,39 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         scanBtn.setText("停止抓取");
         aiBtn.setEnabled(false);
         tableModel.clear();
-        setStatus("正在从 BUFF 抓取实时在售底价...");
+        lastScannedPoolCount = 0;
+        setStatus("正在从 BUFF 多页初筛热门饰品（目标 " + scanPoolSize + " 条）...");
 
         scanThread = Thread.ofVirtual().start(() -> {
             ProxyResolution steamProxyRes = resolveSteamProxy(steamProxy);
             try (HttpClient buffClient = buildDirectHttpClient();
                  HttpClient steamClient = buildSteamHttpClient(steamProxyRes.address)) {
 
-                List<SkinItem> buffItems = fetchBuffCandidates(buffClient, minPrice, maxPrice, keyword, limit);
+                BuffScanResult buffScan = fetchBuffCandidates(buffClient, minPrice, maxPrice, keyword, scanPoolSize);
                 if (!scanning.get() || closed.get()) {
                     return;
                 }
 
+                List<SkinItem> buffItems = buffScan.items;
                 if (buffItems.isEmpty()) {
                     SwingUtilities.invokeLater(() -> setStatus("未查询到符合条件的 BUFF 饰品，请放宽价格区间或关键词。"));
                     return;
                 }
 
-                // 仅在内部按 BUFF 提供的 Steam 估值初筛出最有潜力的前 limit 条，再逐个抓 Steam 真实实时最低价
+                lastScannedPoolCount = buffItems.size();
+
+                // 按 BUFF 内置挂刀折算率初筛排序，只把利润潜力最高的前 verifyLimit 条送去核对 Steam 实时价
                 buffItems.sort(Comparator.comparingDouble(SkinItem::getPreFilterRatio));
-                List<SkinItem> targets = new ArrayList<>(buffItems.subList(0, Math.min(limit, buffItems.size())));
+                List<SkinItem> targets = new ArrayList<>(buffItems.subList(0, Math.min(verifyLimit, buffItems.size())));
+
+                String poolSummary = "BUFF 初筛 " + buffItems.size() + " 条"
+                        + (buffScan.hitRateLimit ? "（触发限流已提前截断）" : "")
+                        + "，精选前 " + targets.size() + " 条";
 
                 SwingUtilities.invokeLater(() -> {
                     if (!closed.get()) {
                         tableModel.setItems(targets);
-                        setStatus("BUFF 抓取完成（" + targets.size() + " 条），正在通过「" + steamProxyRes.describe() + "」抓取 Steam 实时最低价...");
+                        setStatus(poolSummary + "，正在通过「" + steamProxyRes.describe() + "」核对 Steam 实时最低价...");
                     }
                 });
 
@@ -556,7 +580,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                         if (!closed.get()) {
                             item.steamState = SteamState.FETCHING;
                             tableModel.fireTableDataChanged();
-                            setStatus("正在抓取 Steam 实时最低价 (" + currentIndex + "/" + targets.size() + ")：" + item.name);
+                            setStatus("核对 Steam 实时价 (" + currentIndex + "/" + targets.size() + ")：" + item.name);
                         }
                     });
 
@@ -619,15 +643,15 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                         return;
                     }
                     if (!scanning.get()) {
-                        setStatus("已手动停止抓取（Steam 实时价成功 " + finalSuccess + " 条）");
+                        setStatus("已手动停止（" + poolSummary + "，Steam 实测成功 " + finalSuccess + " 条）");
                     } else if (finalRateLimited) {
-                        setStatus("Steam 触发 429 限流：已抓取 " + finalSuccess + " 条，请稍等几分钟或更换代理节点");
+                        setStatus("Steam 触发 429 限流：已核对 " + finalSuccess + " 条，请稍等几分钟或更换代理节点");
                     } else if (finalSuccess == 0 && finalFail > 0) {
-                        setStatus("Steam 实时价全部抓取失败（" + steamProxyRes.describe() + " | " + finalLastError + "），请点「连接配置」测试代理");
+                        setStatus("Steam 实时价全部失败（" + steamProxyRes.describe() + " | " + finalLastError + "），请点「连接配置」测试代理");
                     } else if (finalFail > 0) {
-                        setStatus("抓取完成：Steam 实时价成功 " + finalSuccess + " 条，失败 " + finalFail + " 条（" + finalLastError + "）");
+                        setStatus("完成：" + poolSummary + "，Steam 实测成功 " + finalSuccess + " 条，失败 " + finalFail + " 条");
                     } else {
-                        setStatus("抓取完成：全部 " + finalSuccess + " 条均为 Steam 官方实时最低价，可点击「AI 选品分析」");
+                        setStatus("完成：" + poolSummary + "，全部 " + finalSuccess + " 条均为 Steam 实时最低价，可点「AI 选品」");
                     }
                 });
             } catch (BuffAuthException authEx) {
@@ -758,7 +782,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         setStatus("正在调用全局 AI（" + (modelName == null ? "默认模型" : modelName) + "）分析 7 天卖出最优方案...");
         aiOutputArea.setText("正在基于已核对的 Steam 实时最低价、中位价与 24h 销量生成选品方案，请稍候...");
 
-        List<SkinItem> topItems = verifiedItems.subList(0, Math.min(15, verifiedItems.size()));
+        List<SkinItem> topItems = verifiedItems.subList(0, Math.min(20, verifiedItems.size()));
         JSONArray payload = new JSONArray();
         for (SkinItem item : topItems) {
             JSONObject obj = new JSONObject();
@@ -787,7 +811,11 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                         + "   二、避坑提醒（点名数据中看似高利润但存在虚高价或低流通风险的饰品）；\n"
                         + "   三、7天卖出执行建议（给出分批购入、第 8 天定价策略与止损要点）。";
 
-        String userPrompt = "以下是已实测核对的 BUFF 与 Steam 真实实时价格数据（币种均为人民币，Steam 实收已扣除 5% Steam 费 + 10% CS2 游戏费，hang_ratio = BUFF买价 / Steam实收，越低越赚）：\n"
+        String poolNote = lastScannedPoolCount > 0
+                ? "（已从 BUFF 热门在售 " + lastScannedPoolCount + " 件饰品中初筛出以下高潜力候选并逐项实测 Steam 实时价）"
+                : "";
+        String userPrompt = "以下是已实测核对的 BUFF 与 Steam 真实实时价格数据" + poolNote
+                + "（币种均为人民币，Steam 实收已扣除 5% Steam 费 + 10% CS2 游戏费，hang_ratio = BUFF买价 / Steam实收，越低越赚）：\n"
                 + payload.toString();
 
         aiThread = Thread.ofVirtual().start(() -> {
@@ -820,20 +848,30 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         });
     }
 
-    private List<SkinItem> fetchBuffCandidates(
+    private BuffScanResult fetchBuffCandidates(
             HttpClient client,
             double minPrice,
             double maxPrice,
             String keyword,
-            int targetLimit
+            int scanPoolSize
     ) throws Exception {
-        int pagesToFetch = (keyword.isBlank() || targetLimit > 12) ? 2 : 1;
+        int pagesToFetch = Math.max(1, (scanPoolSize + 19) / 20);
         List<SkinItem> result = new ArrayList<>();
+        Set<Long> seenIds = new HashSet<>();
+        boolean hitRateLimit = false;
 
         for (int page = 1; page <= pagesToFetch; page++) {
             if (!scanning.get() || closed.get()) {
                 break;
             }
+            int currentPage = page;
+            int collectedSoFar = result.size();
+            SwingUtilities.invokeLater(() -> {
+                if (!closed.get()) {
+                    setStatus("正在 BUFF 初筛：第 " + currentPage + "/" + pagesToFetch + " 页（已收集 " + collectedSoFar + " 条）...");
+                }
+            });
+
             StringBuilder url = new StringBuilder(
                     "https://buff.163.com/api/market/goods?game=csgo&page_num=" + page
                             + "&page_size=20&sort_by=sell_num.desc"
@@ -863,9 +901,16 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                 throw new BuffAuthException("HTTP " + status + " 访问受限");
             }
             if (status == 429) {
+                if (!result.isEmpty()) {
+                    hitRateLimit = true;
+                    break;
+                }
                 throw new RuntimeException("BUFF 请求过于频繁 (HTTP 429)，请稍后再试");
             }
             if (status != 200) {
+                if (!result.isEmpty()) {
+                    break;
+                }
                 throw new RuntimeException("BUFF 接口异常 (HTTP " + status + ")");
             }
 
@@ -876,6 +921,10 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                 if ("Login Required".equalsIgnoreCase(code) || "Action Forbidden".equalsIgnoreCase(code)
                         || error.contains("登录") || error.toLowerCase(Locale.ROOT).contains("login")) {
                     throw new BuffAuthException(error.isBlank() ? code : error);
+                }
+                if (!result.isEmpty() && (error.contains("频繁") || error.toLowerCase(Locale.ROOT).contains("too many"))) {
+                    hitRateLimit = true;
+                    break;
                 }
                 throw new RuntimeException("BUFF 返回错误：" + (error.isBlank() ? code : error));
             }
@@ -894,13 +943,17 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
                 if (obj == null) {
                     continue;
                 }
+                long buffId = obj.optLong("id", 0L);
+                if (buffId > 0 && !seenIds.add(buffId)) {
+                    continue;
+                }
                 double sellMin = parsePlainDouble(obj.optString("sell_min_price", ""));
                 String hashName = obj.optString("market_hash_name", "").trim();
                 if (sellMin <= 0 || hashName.isEmpty()) {
                     continue;
                 }
                 SkinItem skin = new SkinItem();
-                skin.buffId = obj.optLong("id", 0L);
+                skin.buffId = buffId;
                 skin.name = obj.optString("name", hashName);
                 skin.marketHashName = hashName;
                 skin.buffPrice = sellMin;
@@ -914,14 +967,15 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
             }
 
             int totalPage = data.optInt("total_page", 1);
-            if (page >= totalPage) {
+            if (page >= totalPage || result.size() >= scanPoolSize) {
                 break;
             }
-            if (page < pagesToFetch) {
-                Thread.sleep(600);
+            // 每翻一页稳定间隔 1 秒，保护个人 BUFF Cookie 不触发反爬验证
+            if (page < pagesToFetch && scanning.get() && !closed.get()) {
+                Thread.sleep(1000);
             }
         }
-        return result;
+        return new BuffScanResult(result, hitRateLimit);
     }
 
     private SteamFetchResult fetchSteamOverviewWithRetry(HttpClient client, String marketHashName) throws InterruptedException {
@@ -1130,6 +1184,17 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         return null;
     }
 
+    private static String sanitizeCookie(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String clean = raw.replace("\r", "").replace("\n", "").trim();
+        if (clean.toLowerCase(Locale.ROOT).startsWith("cookie:")) {
+            clean = clean.substring("cookie:".length()).trim();
+        }
+        return clean;
+    }
+
     // 按 Steam CS2 官方规则逐分计算卖家净到手价：5% Steam 交易费 + 10% CS2 游戏费（各项最低 0.01 元）
     private static double calcSteamNetProceeds(double steamListPrice) {
         if (steamListPrice <= 0.02) {
@@ -1288,6 +1353,9 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         }
     }
 
+    private record BuffScanResult(List<SkinItem> items, boolean hitRateLimit) {
+    }
+
     private static final class BuffAuthException extends Exception {
         BuffAuthException(String message) {
             super(message);
@@ -1332,7 +1400,7 @@ public class BuffSteamArbitragePanel extends JPanel implements AutoCloseable {
         String marketHashName = "";
         double buffPrice;
         int buffSellNum;
-        double buffSteamHintPrice; // 仅用于抓取前初筛排序，绝不展示为 Steam 实时价
+        double buffSteamHintPrice; // 仅用于多页初筛排序，绝不展示为 Steam 实时价
         double steamLowestPrice;
         double steamMedianPrice;
         int steamVolume = -1;
